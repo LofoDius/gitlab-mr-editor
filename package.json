@@ -1,0 +1,48 @@
+{
+  "name": "gitlab-mr-editor",
+  "version": "0.1.0",
+  "private": true,
+  "description": "A focused desktop editor for GitLab merge requests",
+  "main": "dist-electron/electron/main.js",
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "build": "tsc -p tsconfig.electron.json && vite build",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.electron.json --noEmit",
+    "test": "tsx --test tests/*.test.ts",
+    "test:ui": "playwright test",
+    "test:desktop": "npm run build && node scripts/smoke.mjs",
+    "package": "npm run build && electron-builder --mac --arm64"
+  },
+  "dependencies": {
+    "monaco-editor": "^0.57.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "vscode-jsonrpc": "^8.2.1"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.65.1",
+    "@types/node": "^22.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^6.3.0",
+    "electron": "^45.4.1",
+    "electron-builder": "^26.0.12",
+    "prettier": "^3.10.1",
+    "tsx": "^4.19.3",
+    "typescript": "^5.7.3",
+    "vite": "^8.3.8"
+  },
+  "build": {
+    "appId": "app.mreditor.desktop",
+    "productName": "MR Editor",
+    "files": [
+      "dist/**",
+      "dist-electron/**",
+      "package.json"
+    ],
+    "mac": {
+      "target": "dmg",
+      "category": "public.app-category.developer-tools"
+    }
+  }
+}

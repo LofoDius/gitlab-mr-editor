@@ -1,0 +1,29 @@
+image: node:24
+
+stages:
+  - verify
+
+verify:
+  stage: verify
+  variables:
+    CI: "true"
+    npm_config_cache: "$CI_PROJECT_DIR/.npm"
+  cache:
+    key:
+      files:
+        - package-lock.json
+    paths:
+      - .npm/
+  script:
+    - npm ci
+    - npm run typecheck
+    - npm test
+    - npx playwright install --with-deps chromium
+    - npm run test:ui
+    - npm run build
+  artifacts:
+    when: always
+    expire_in: 7 days
+    paths:
+      - test-results/
+      - dist/
