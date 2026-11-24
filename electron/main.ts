@@ -1,15 +1,25 @@
-import { app, BrowserWindow, ipcMain, safeStorage } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, safeStorage, screen, shell } from 'electron';
 import { Store } from './store.js';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readFile, stat } from 'node:fs/promises';
 import { GitLab, cancelGitLabReads } from './gitlab.js';
 import { Workspaces } from './workspace.js';
+import { discoverJdks, inspectJdk, JavaTools } from './java-tools.js';
 import { JavaService } from './java.js';
 import { prepareAskpass, cancelGitFetch } from './git.js';
-import type { Connection, Settings, Status } from '../shared/types.js';
+import type { ResolveConflicts } from './conflicts.js';
+import type { Connection, MrDescription, Settings, Status } from '../shared/types.js';
 
 let window: BrowserWindow;
+let conflictDialog:
+  | {
+      window: BrowserWindow;
+      details: Parameters<ResolveConflicts>[0];
+      submit: (resolutions: unknown) => Promise<void>;
+    }
+  | undefined;
+let descriptionWindow: { window: BrowserWindow; details: Promise<MrDescription> } | undefined;
 let allowClose = false;
 let api: GitLab | undefined, workspaces: Workspaces | undefined;
 if (process.env.MR_EDITOR_TEST_DATA) app.setPath('userData', process.env.MR_EDITOR_TEST_DATA);
@@ -30,8 +40,9 @@ const store = new Store<{ settings: Settings; secret: string }>(
 );
 const status = (message: string) =>
   window?.webContents.send('status', { scope: 'operation', message } satisfies Status);
-const java = new JavaService((method, params) =>
-  window?.webContents.send('lsp-event', { method, params }),
+const java = new JavaService(
+  (method, params) => window?.webContents.send('lsp-event', { method, params }),
+  new JavaTools(path.join(app.getPath('userData'), 'java-tools'), status),
 );
 const integer = (n: unknown) => {
   if (!Number.isSafeInteger(n) || (n as number) < 1) throw new Error('Недопустимый ID.');
@@ -72,7 +83,142 @@ async function connect(connection: Connection, save: boolean) {
   );
   return user;
 }
+function loadRenderer(target: BrowserWindow, view?: 'conflicts' | 'description') {
+  if (process.env.MR_EDITOR_DEV === '1')
+    return target.loadURL(`http://127.0.0.1:5173${view ? `/?${view}=1` : ''}`);
+  return target.loadFile(path.join(__dirname, '../../dist/index.html'), {
+    query: view ? { [view]: '1' } : undefined,
+  });
+}
+async function openDescription(id: number, iid: number, projectPath: string) {
+  if (descriptionWindow) {
+    descriptionWindow.window.focus();
+    return;
+  }
+  const client = services().api;
+  const child = new BrowserWindow({
+    parent: window,
+    modal: true,
+    show: false,
+    width: 840,
+    height: 650,
+    title: `Описание МРа !${iid}`,
+    backgroundColor: '#151820',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
+  });
+  const details = async (): Promise<MrDescription> => {
+    const mr = await client.mr(id, iid);
+    const markdown = mr.description ?? '';
+    const projectUrl = `${client.connection.server}/${projectPath.split('/').map(encodeURIComponent).join('/')}/`;
+    const description = { title: mr.title, markdown, mrUrl: mr.web_url, projectUrl };
+    if (!markdown.trim()) return description;
+    try {
+      const { html } = await client.markdown(markdown, projectPath);
+      if (typeof html !== 'string') throw new Error('GitLab вернул некорректное описание.');
+      return { ...description, html };
+    } catch (error) {
+      return { ...description, error: error instanceof Error ? error.message : String(error) };
+    }
+  };
+  descriptionWindow = { window: child, details: details() };
+  // The renderer may request the details after the API request has already failed.
+  void descriptionWindow.details.catch(() => {});
+  child.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:\/\//i.test(url)) void shell.openExternal(url).catch(() => {});
+    return { action: 'deny' };
+  });
+  child.webContents.on('will-navigate', (event) => event.preventDefault());
+  child.once('ready-to-show', () => child.show());
+  child.once('closed', () => {
+    descriptionWindow = undefined;
+  });
+  await loadRenderer(child, 'description').catch((error) => {
+    if (!child.isDestroyed()) child.destroy();
+    if (!window.isDestroyed()) throw error;
+  });
+}
+const resolveConflicts: ResolveConflicts = (details, apply) =>
+  new Promise((resolve, reject) => {
+    if (conflictDialog) throw new Error('Окно разрешения конфликтов уже открыто.');
+    const { width, height } = screen.getDisplayMatching(window.getBounds()).workAreaSize;
+    const child = new BrowserWindow({
+      parent: window,
+      modal: true,
+      show: false,
+      width: Math.min(1480, width),
+      height: Math.min(900, height),
+      minWidth: Math.min(950, width),
+      minHeight: Math.min(580, height),
+      title: 'Разрешение конфликтов',
+      backgroundColor: '#151820',
+      webPreferences: {
+        preload: path.join(__dirname, 'preload.js'),
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+      },
+    });
+    let saving = false;
+    let result: Awaited<ReturnType<typeof apply>> | null = null;
+    conflictDialog = {
+      window: child,
+      details,
+      submit: async (choices) => {
+        if (saving) throw new Error('Решения уже отправляются.');
+        saving = true;
+        try {
+          result = await apply(choices);
+        } finally {
+          saving = false;
+        }
+        child.close();
+      },
+    };
+    child.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    child.webContents.on('will-navigate', (event) => event.preventDefault());
+    child.once('ready-to-show', () => child.show());
+    child.on('close', (event) => {
+      if (saving) event.preventDefault();
+    });
+    child.once('closed', () => {
+      conflictDialog = undefined;
+      resolve(result);
+    });
+    void loadRenderer(child, 'conflicts').catch((error) => {
+      reject(error);
+      child.destroy();
+    });
+  });
 function register() {
+  ipcMain.handle('descriptionDetails', (event) => {
+    if (
+      !descriptionWindow ||
+      event.sender !== descriptionWindow.window.webContents ||
+      event.senderFrame !== event.sender.mainFrame
+    )
+      throw new Error('Недоверенный IPC sender.');
+    return descriptionWindow.details;
+  });
+  const currentDialog = (event: Electron.IpcMainInvokeEvent) => {
+    const dialog = conflictDialog;
+    if (
+      !dialog ||
+      event.sender !== dialog.window.webContents ||
+      event.senderFrame !== event.sender.mainFrame
+    )
+      throw new Error('Недоверенный IPC sender.');
+    return dialog;
+  };
+  ipcMain.handle('conflictDetails', (event) => currentDialog(event).details);
+  ipcMain.handle('submitConflicts', (event, choices: unknown) =>
+    currentDialog(event).submit(choices),
+  );
+  ipcMain.handle('closeConflicts', (event) => currentDialog(event).window.close());
   const handlers: Record<string, (...args: any[]) => any> = {
     settings: () => store.get('settings'),
     closeReady: () => {
@@ -103,7 +249,23 @@ function register() {
       workspaces = undefined;
       store.set('secret', '');
     },
+    listJdks: () => discoverJdks(store.get('settings')),
+    chooseJdk: async () => {
+      const { canceled, filePaths } = await dialog.showOpenDialog(window, {
+        title: 'Добавить JDK',
+        properties: ['openDirectory', 'treatPackageAsDirectory'],
+      });
+      if (canceled) return null;
+      const jdk = await inspectJdk(filePaths[0]);
+      if (!jdk) throw new Error('Выберите каталог JDK с java и javac.');
+      return jdk;
+    },
     saveSettings: (s: Settings) => {
+      if (s.projectJdk !== undefined) string(s.projectJdk);
+      if (s.manualJdks !== undefined) {
+        if (!Array.isArray(s.manualJdks)) throw new Error('Недопустимый список JDK.');
+        s.manualJdks.forEach((home) => string(home));
+      }
       for (const key of [
         'server',
         'caFile',
@@ -128,7 +290,10 @@ function register() {
         throw new Error('Недопустимое состояние.');
       return services().api.mrs(integer(id), integer(page), state);
     },
-    mr: (id: number, iid: number) => services().api.mr(integer(id), integer(iid)),
+    mr: (id: number, iid: number) => services().api.review(integer(id), integer(iid)),
+    preloadProject: async (id: number) => {
+      await services().ws.preload(integer(id));
+    },
     open: async (id: number, iid: number) => {
       java.stop();
       return services().ws.open(integer(id), integer(iid));
@@ -138,6 +303,11 @@ function register() {
       services().ws.draft(string(key), string(filename), string(content, 8 * 1024 * 1024)),
     discard: (key: string) => services().ws.discard(string(key)),
     send: (key: string, message: string) => services().ws.send(string(key), string(message)),
+    refreshTarget: (key: string) => services().ws.refreshTarget(string(key)),
+    mergeTarget: (key: string) => services().ws.mergeTarget(string(key), resolveConflicts),
+    openConflict: (key: string) => services().ws.mergeTarget(string(key), resolveConflicts, true),
+    openDescription: (id: number, iid: number, projectPath: string) =>
+      openDescription(integer(id), integer(iid), string(projectPath)),
     discussions: (id: number, iid: number) => services().api.discussions(integer(id), integer(iid)),
     comment: async (
       id: number,
@@ -235,6 +405,9 @@ function register() {
     });
 }
 app.whenReady().then(async () => {
+  if (!app.isPackaged) {
+    app.dock?.setIcon(path.join(app.getAppPath(), 'assets/mr-editor-icon.png'));
+  }
   await prepareAskpass(path.join(app.getPath('userData'), 'helpers'));
   register();
   window = new BrowserWindow({
@@ -263,8 +436,7 @@ app.whenReady().then(async () => {
   window.webContents.session.setPermissionRequestHandler((_wc, _permission, callback) =>
     callback(false),
   );
-  if (process.env.MR_EDITOR_DEV === '1') await window.loadURL('http://127.0.0.1:5173');
-  else await window.loadFile(path.join(__dirname, '../../dist/index.html'));
+  await loadRenderer(window);
 });
 app.on('window-all-closed', () => {
   java.stop();

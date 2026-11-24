@@ -1,7 +1,7 @@
 import https from 'node:https';
-import type { ClientRequest } from 'node:http';
+import type { ClientRequest, IncomingHttpHeaders } from 'node:http';
 import { readFile } from 'node:fs/promises';
-import type { Connection, Project, MergeRequest, User, Discussion } from '../shared/types.js';
+import type { Connection, Project, MergeRequest, User, Discussion, Page } from '../shared/types.js';
 const reads = new Set<ClientRequest>();
 export function cancelGitLabReads() {
   for (const request of reads) request.destroy(new Error('Операция отменена.'));
@@ -18,6 +18,16 @@ export class GitLab {
     connection.server = serverUrl(connection.server);
   }
   async request<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
+    return (await this.requestWithHeaders<T>(path, method, body)).data;
+  }
+  private async requestWithHeaders<T>(
+    path: string,
+    method = 'GET',
+    body?: unknown,
+  ): Promise<{
+    data: T;
+    headers: IncomingHttpHeaders;
+  }> {
     const ca = this.connection.caFile ? await readFile(this.connection.caFile) : undefined;
     const data = body === undefined ? undefined : JSON.stringify(body);
     return new Promise((resolve, reject) => {
@@ -52,7 +62,7 @@ export class GitLab {
                 ),
               );
             try {
-              resolve(result ? JSON.parse(result) : undefined);
+              resolve({ data: result ? JSON.parse(result) : undefined, headers: response.headers });
             } catch {
               reject(new Error('GitLab вернул некорректный JSON.'));
             }
@@ -72,27 +82,47 @@ export class GitLab {
   user() {
     return this.request<User>('/user');
   }
+  private async page<T>(path: string): Promise<Page<T>> {
+    const { data, headers } = await this.requestWithHeaders<T[]>(path);
+    return {
+      rows: data,
+      hasNext:
+        /^[1-9]\d*$/.test(String(headers['x-next-page'])) ||
+        /;\s*rel="next"/.test(String(headers.link ?? '')),
+    };
+  }
   async projects(search: string, page: number) {
     const params = `simple=true&per_page=50&page=${page}&search=${encodeURIComponent(search)}&order_by=name&sort=asc`;
     const [starred, available] = await Promise.all([
-      this.request<Project[]>(`/projects?starred=true&${params}`),
-      this.request<Project[]>(`/projects?${params}`),
+      this.page<Project>(`/projects?starred=true&${params}`),
+      this.page<Project>(`/projects?${params}`),
     ]);
     const map = new Map<number, Project>();
-    for (const p of starred) map.set(p.id, { ...p, starred: true });
-    for (const p of available) if (!map.has(p.id)) map.set(p.id, p);
-    return [...map.values()];
+    for (const p of starred.rows) map.set(p.id, { ...p, starred: true });
+    for (const p of available.rows) if (!map.has(p.id)) map.set(p.id, p);
+    return { rows: [...map.values()], hasNext: starred.hasNext || available.hasNext };
   }
   project(id: number) {
     return this.request<Project>(`/projects/${id}`);
   }
   mrs(id: number, page: number, state: string) {
-    return this.request<MergeRequest[]>(
+    return this.page<MergeRequest>(
       `/projects/${id}/merge_requests?state=${encodeURIComponent(state)}&per_page=50&page=${page}&order_by=updated_at&sort=desc`,
     );
   }
   mr(id: number, iid: number) {
     return this.request<MergeRequest>(`/projects/${id}/merge_requests/${iid}`);
+  }
+  async review(id: number, iid: number): Promise<MergeRequest> {
+    const mr = await this.mr(id, iid);
+    if (mr.state !== 'opened') return mr;
+    const approvals = await this.request<{ approved_by: { user: User }[] }>(
+      `/projects/${id}/merge_requests/${iid}/approvals`,
+    ).catch(() => undefined);
+    return { ...mr, approvedBy: approvals?.approved_by?.map(({ user }) => user.id) };
+  }
+  markdown(text: string, project: string) {
+    return this.request<{ html: string }>('/markdown', 'POST', { text, gfm: true, project });
   }
   discussions(id: number, iid: number, page = 1): Promise<Discussion[]> {
     return this.request<Discussion[]>(

@@ -1,23 +1,52 @@
-import { lazy, Suspense, useEffect, useRef, useState } from 'react';
-import type { Discussion, MergeRequest, Project, Settings, User, Workspace } from '../shared/types';
+import { lazy, Suspense, useMemo, useEffect, useRef, useState } from 'react';
+import type {
+  Discussion,
+  Jdk,
+  MergeRequest,
+  Project,
+  Settings,
+  User,
+  Workspace,
+} from '../shared/types';
 const Editor = lazy(() => import('./Editor').then((module) => ({ default: module.Editor })));
-import { FileTree } from './FileTree';
+import { FileTree, filesInTreeOrder } from './FileTree';
+import { usePagedList } from './usePagedList';
 
 const api = window.api;
+const isMergeStatusPending = (status: string) =>
+  ['unchecked', 'checking', 'preparing', 'approvals_syncing'].includes(status);
+function RefreshIcon() {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      width="17"
+      height="17"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M20 4v6h-6M20 10a8 8 0 1 0-.5 6" />
+    </svg>
+  );
+}
+
 export function App() {
   const [settings, setSettings] = useState<Settings>();
+  const [jdks, setJdks] = useState<Jdk[]>([]);
+  const [jdkError, setJdkError] = useState('');
+  const [jdkLoading, setJdkLoading] = useState(false);
   const [user, setUser] = useState<User | null>(null),
     [token, setToken] = useState('');
   const [busy, setBusy] = useState(false),
     [message, setMessage] = useState(''),
     [error, setError] = useState('');
-  const [projects, setProjects] = useState<Project[]>([]),
-    [search, setSearch] = useState(''),
-    [projectPage, setProjectPage] = useState(1),
+  const [search, setSearch] = useState(''),
     [selector, setSelector] = useState(false);
   const [project, setProject] = useState<Project>(),
-    [mrs, setMrs] = useState<MergeRequest[]>([]),
-    [mrPage, setMrPage] = useState(1),
+    [mrRefresh, setMrRefresh] = useState(0),
     [filter, setFilter] = useState('opened');
   const [mr, setMr] = useState<MergeRequest>(),
     [workspace, setWorkspace] = useState<Workspace>(),
@@ -25,6 +54,10 @@ export function App() {
   const [showSettings, setShowSettings] = useState(false),
     [showDiscussions, setShowDiscussions] = useState(false),
     [discussions, setDiscussions] = useState<Discussion[]>([]);
+  const [fileEntry, setFileEntry] = useState<-1 | 1>();
+  const [fileSelection, setFileSelection] = useState(0);
+  const [checkingHead, setCheckingHead] = useState<string>();
+  const codePanel = useRef<HTMLElement>(null);
   const [body, setBody] = useState(''),
     [reply, setReply] = useState<string>(),
     [line, setLine] = useState(1),
@@ -49,6 +82,18 @@ export function App() {
       setBusy(false);
     }
   };
+  const projectControl = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!user || !selector) return;
+    const closeOnOutsideClick = (event: MouseEvent) => {
+      if (event.target instanceof Node && !projectControl.current?.contains(event.target)) {
+        setSelector(false);
+      }
+    };
+    document.addEventListener('click', closeOnOutsideClick, true);
+    return () => document.removeEventListener('click', closeOnOutsideClick, true);
+  }, [user, selector]);
+
   useEffect(() => {
     void run(async () => {
       setSettings(await api.settings());
@@ -76,25 +121,21 @@ export function App() {
       lsp();
     };
   }, []);
+  const projectId = project?.id;
   useEffect(() => {
-    if (!user) return;
-    let active = true;
-    const timer = setTimeout(() => {
-      api
-        .projects(search, 1)
-        .then((rows) => {
-          if (active) {
-            setProjects(rows);
-            setProjectPage(1);
-          }
-        })
-        .catch((e) => active && setError(e.message));
-    }, 250);
-    return () => {
-      active = false;
-      clearTimeout(timer);
-    };
-  }, [user, search]);
+    if (user && projectId) void api.preloadProject(projectId).catch(() => {});
+  }, [user, projectId]);
+  const loadProjects = useMemo(
+    () => (user && selector ? (page: number) => api.projects(search, page) : undefined),
+    [user, selector, search],
+  );
+  const loadMrs = useMemo(
+    () =>
+      user && !mr && projectId ? (page: number) => api.mrs(projectId, page, filter) : undefined,
+    [user, mr, projectId, filter, mrRefresh],
+  );
+  const projects = usePagedList(loadProjects, setError, 250);
+  const mrs = usePagedList(loadMrs, setError);
   const flush = async () => {
     await writes.current;
     if (writeError.current) throw writeError.current;
@@ -104,7 +145,6 @@ export function App() {
     void run(async () => {
       const saved = await api.project(settings.lastProject!);
       setProject(saved);
-      await loadMrs(saved);
     });
   }, [user, settings?.lastProject]);
   const change = (content: string) => {
@@ -125,21 +165,16 @@ export function App() {
         },
       );
   };
-  const loadMrs = async (p: Project, state = filter, page = 1) => {
-    const rows = await api.mrs(p.id, page, state);
-    setMrs((old) => (page === 1 ? rows : [...old, ...rows]));
-    setMrPage(page);
-  };
   const selectProject = (p: Project) =>
     void run(async () => {
       await flush();
+      setCheckingHead(undefined);
       setProject(p);
       setSelector(false);
       setMr(undefined);
       setWorkspace(undefined);
       setJavaReady(false);
       await api.javaStop();
-      await loadMrs(p);
       if (settings) {
         const next = { ...settings, lastProject: p.id };
         setSettings(next);
@@ -150,11 +185,15 @@ export function App() {
     void run(async () => {
       await flush();
       setJavaReady(false);
-      const current = await api.mr(project!.id, item.iid);
-      const ws = await api.open(project!.id, item.iid);
+      const [current, ws] = await Promise.all([
+        api.mr(project!.id, item.iid),
+        api.open(project!.id, item.iid),
+      ]);
       setMr(current);
       setWorkspace(ws);
       setFilePath(ws.files[0]?.path || '');
+      setFileEntry(1);
+      setLine(1);
       setCommit(`Fix: ${current.title.replace(/^Draft:\s*/i, '')}`);
       setShowDiscussions(false);
       setInline(false);
@@ -166,19 +205,102 @@ export function App() {
       if (showDiscussions) setDiscussions(await api.discussions(project.id, mr.iid));
     }
   };
+  const reviewIid = mr?.state === 'opened' ? mr.iid : undefined;
+  useEffect(() => {
+    if (!projectId || !reviewIid || busy) return;
+    let active = true;
+    let timer: ReturnType<typeof setTimeout>;
+    const poll = async () => {
+      try {
+        const current = await api.mr(projectId, reviewIid);
+        if (!active) return;
+        setMr(current);
+        if (
+          checkingHead &&
+          (current.state !== 'opened' ||
+            (current.sha === checkingHead && !isMergeStatusPending(current.detailed_merge_status)))
+        )
+          setCheckingHead(undefined);
+      } catch {
+        // Keep the last known status while GitLab is unavailable.
+      } finally {
+        if (active) timer = setTimeout(poll, checkingHead ? 1000 : 5000);
+      }
+    };
+    timer = setTimeout(poll, checkingHead ? 0 : 3000);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [projectId, reviewIid, busy, checkingHead]);
+  const leaveMr = async () => {
+    setMr(undefined);
+    setWorkspace(undefined);
+    setJavaReady(false);
+    setCheckingHead(undefined);
+    await api.javaStop();
+  };
   const action = (name: string) =>
     void run(async () => {
+      const leavesMr = name === 'close' || name === 'merge';
+      if (leavesMr) await flush();
       await api.action(project!.id, mr!.iid, name, mr!.sha, { squash, removeSource });
       setMergeDialog(false);
-      await refreshMr();
+      if (leavesMr) await leaveMr();
+      else await refreshMr();
       setMessage('Действие выполнено.');
     });
   const file = workspace?.files.find((f) => f.path === filePath);
+  const unavailable = file?.binary || file?.special;
+  useEffect(() => {
+    if (unavailable) codePanel.current?.focus();
+  }, [filePath, fileSelection, unavailable]);
+  const selectFile = (path: string, direction?: -1 | 1) =>
+    void run(async () => {
+      await flush();
+      setFileEntry(direction);
+      setFilePath(path);
+      setFileSelection((selection) => selection + 1);
+      if (path !== filePath) setLine(1);
+    });
+  const adjacentFile = (direction: -1 | 1) => {
+    if (busy || !workspace) return;
+    const files = filesInTreeOrder(workspace.files);
+    const next = files[files.findIndex((item) => item.path === filePath) + direction];
+    if (next) selectFile(next.path, direction);
+  };
+  const updateSource = (conflictsOnly: boolean) =>
+    void run(async () => {
+      if (!workspace || !mr) return;
+      await flush();
+      const next = await (conflictsOnly
+        ? api.openConflict(workspace.key)
+        : api.mergeTarget(workspace.key));
+      if (next) {
+        setWorkspace(next);
+        if (!next.files.some((item) => item.path === filePath)) {
+          setFileEntry(undefined);
+          setFilePath(next.files[0]?.path ?? '');
+        }
+        setMessage(`Ветка ${mr.source_branch} обновлена.`);
+      }
+      await refreshMr();
+    });
+  const approved = !!user && !!mr?.approvedBy?.includes(user.id);
+  const checkingMerge =
+    mr?.state === 'opened' && (!!checkingHead || isMergeStatusPending(mr.detailed_merge_status));
+  const branchConflict =
+    mr?.state === 'opened' &&
+    !checkingMerge &&
+    (mr.has_conflicts || mr.detailed_merge_status === 'conflict');
   const changed = workspace
     ? Object.keys(workspace.drafts).filter(
         (p) => workspace.drafts[p] !== workspace.files.find((f) => f.path === p)?.after,
       )
     : [];
+  const projectPath = project?.path_with_namespace ?? '';
+  const projectNameStart = projectPath.lastIndexOf('/') + 1;
+
   if (!settings)
     return (
       <main className="welcome">
@@ -193,8 +315,8 @@ export function App() {
           <span className="logo">↗</span> MR Editor
         </div>
         {user && (
-          <div className="project-control">
-            <button onClick={() => setSelector(!selector)}>
+          <div className="project-control" ref={projectControl}>
+            <button aria-expanded={selector} onClick={() => setSelector(!selector)}>
               {project?.path_with_namespace || 'Выберите проект'} <span>⌄</span>
             </button>
             {selector && (
@@ -206,7 +328,7 @@ export function App() {
                   onChange={(e) => setSearch(e.target.value)}
                 />
                 <div className="project-results">
-                  {[...projects]
+                  {[...projects.rows]
                     .sort(
                       (a, b) =>
                         Number(!!b.starred) - Number(!!a.starred) || a.name.localeCompare(b.name),
@@ -217,20 +339,9 @@ export function App() {
                         {p.path_with_namespace}
                       </button>
                     ))}
-                  {!projects.length && <p>Проекты не найдены</p>}
-                  <button
-                    onClick={() =>
-                      void run(async () => {
-                        const rows = await api.projects(search, projectPage + 1);
-                        setProjects((old) => [
-                          ...new Map([...old, ...rows].map((p) => [p.id, p])).values(),
-                        ]);
-                        setProjectPage(projectPage + 1);
-                      })
-                    }
-                  >
-                    Загрузить ещё
-                  </button>
+                  {!projects.loading && !projects.rows.length && <p>Проекты не найдены</p>}
+                  {projects.loading && <p role="status">Загрузка проектов…</p>}
+                  <div className="list-end" ref={projects.setEnd} aria-hidden="true" />
                 </div>
               </div>
             )}
@@ -239,8 +350,21 @@ export function App() {
         <div className="spacer" />
         <span className="muted">{user?.name}</span>
         {user && (
-          <button className="quiet" onClick={() => setShowSettings(true)}>
-            Настройки
+          <button
+            className="quiet settings-button"
+            aria-label="Настройки"
+            title="Настройки"
+            onClick={() => {
+              setShowSettings(true);
+              setJdkError('');
+              setJdkLoading(true);
+              void api
+                .listJdks()
+                .then(setJdks, (error) => setJdkError(String(error)))
+                .finally(() => setJdkLoading(false));
+            }}
+          >
+            <span aria-hidden="true">⚙</span>
           </button>
         )}
       </header>
@@ -308,34 +432,37 @@ export function App() {
         </main>
       ) : !mr ? (
         <main className="list-page">
-          <div className="list-heading">
-            <div>
-              <div className="eyebrow">
-                {project?.path_with_namespace || 'РАБОЧЕЕ ПРОСТРАНСТВО'}
-              </div>
-              <h1>Merge requests</h1>
-              <p className="muted">Небольшие правки без лишних действий.</p>
-            </div>
-            {project && (
-              <>
+          {project && (
+            <div className="list-heading">
+              <h1>
+                {projectNameStart > 0 && (
+                  <span className="project-namespace">{projectPath.slice(0, projectNameStart)}</span>
+                )}
+                {projectPath.slice(projectNameStart)}
+              </h1>
+              <div className="mr-filter">
                 <select
+                  aria-label="Статус МРов"
                   value={filter}
-                  onChange={(e) => {
-                    setFilter(e.target.value);
-                    void run(() => loadMrs(project, e.target.value));
-                  }}
+                  onChange={(e) => setFilter(e.target.value)}
                 >
                   <option value="opened">Открытые</option>
                   <option value="merged">Влитые</option>
                   <option value="closed">Закрытые</option>
                   <option value="all">Все</option>
                 </select>
-                <button disabled={busy} onClick={() => void run(() => loadMrs(project))}>
-                  Обновить
-                </button>
-              </>
-            )}
-          </div>
+              </div>
+              <button
+                className="mr-icon-button"
+                aria-label="Обновить список МРов"
+                title="Обновить список МРов"
+                disabled={busy}
+                onClick={() => setMrRefresh((revision) => revision + 1)}
+              >
+                <RefreshIcon />
+              </button>
+            </div>
+          )}
           {!project ? (
             <div className="empty">
               <span>⌘</span>
@@ -345,7 +472,7 @@ export function App() {
             </div>
           ) : (
             <div className="mr-list">
-              {mrs.map((item) => (
+              {mrs.rows.map((item) => (
                 <button className="mr-row" key={item.id} disabled={busy} onClick={() => open(item)}>
                   <span className={`mr-icon ${item.state}`}>⑂</span>
                   <div>
@@ -359,13 +486,9 @@ export function App() {
                   <span>→</span>
                 </button>
               ))}
-              {!mrs.length && <div className="empty">МРов в этом списке нет.</div>}
-              <button
-                disabled={busy}
-                onClick={() => void run(() => loadMrs(project, filter, mrPage + 1))}
-              >
-                Загрузить ещё
-              </button>
+              {!mrs.loading && !mrs.rows.length && <div className="empty">МРов нет</div>}
+              {mrs.loading && <p role="status">Загрузка МРов…</p>}
+              <div className="list-end" ref={mrs.setEnd} aria-hidden="true" />
             </div>
           )}
         </main>
@@ -373,20 +496,47 @@ export function App() {
         <>
           <section className="mr-header">
             <button
-              className="quiet"
+              className="mr-icon-button quiet"
+              aria-label="Назад к списку МРов"
+              title="Назад к списку МРов"
               disabled={busy}
               onClick={() =>
                 void run(async () => {
                   await flush();
-                  setMr(undefined);
-                  setWorkspace(undefined);
-                  setJavaReady(false);
-                  await api.javaStop();
-                  await loadMrs(project!);
+                  await leaveMr();
                 })
               }
             >
-              ← Все МРы
+              <svg
+                viewBox="0 0 24 24"
+                width="17"
+                height="17"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M19 12H5m7 7-7-7 7-7" />
+              </svg>
+            </button>
+            <button
+              className="mr-icon-button"
+              aria-label="Обновить"
+              title="Обновить МР"
+              disabled={busy}
+              onClick={() =>
+                void run(async () => {
+                  await refreshMr();
+                  if (workspace && mr.state === 'opened') {
+                    const targetAhead = await api.refreshTarget(workspace.key);
+                    setWorkspace((current) => current && { ...current, targetAhead });
+                  }
+                })
+              }
+            >
+              <RefreshIcon />
             </button>
             <div className="mr-title">
               <h2>{mr.title}</h2>
@@ -394,8 +544,15 @@ export function App() {
                 !{mr.iid} · {mr.source_branch} → {mr.target_branch} · {mr.state}
               </div>
             </div>
-            <button disabled={busy} onClick={() => void run(refreshMr)}>
-              Обновить
+            <button
+              disabled={busy}
+              onClick={() =>
+                void run(() =>
+                  api.openDescription(project!.id, mr.iid, project!.path_with_namespace),
+                )
+              }
+            >
+              Описание
             </button>
             <button
               disabled={busy}
@@ -419,15 +576,36 @@ export function App() {
           </section>
           <div className="review-actions">
             <span className="badge">CI: {mr.head_pipeline?.status || 'нет pipeline'}</span>
-            <span className="muted">{mr.detailed_merge_status}</span>
+            {checkingMerge ? (
+              <span className="merge-checking muted" role="status">
+                <span className="spinner" aria-hidden="true" />
+                Проверка возможности слияния…
+              </span>
+            ) : branchConflict ? (
+              <button
+                className="merge-conflict"
+                disabled={busy || !workspace}
+                onClick={() => updateSource(true)}
+              >
+                Конфликт веток · Разрешить…
+              </button>
+            ) : (
+              <span className="muted">{mr.detailed_merge_status}</span>
+            )}
             <span className="spacer" />
             {mr.state === 'opened' && (
               <>
-                <button disabled={busy} onClick={() => action('approve')}>
-                  Approve
-                </button>
-                <button disabled={busy} onClick={() => action('unapprove')}>
-                  Снять approve
+                <button
+                  className="approve-toggle"
+                  aria-pressed={approved}
+                  disabled={busy || mr.approvedBy === undefined}
+                  title={mr.approvedBy === undefined ? 'Статус Approve недоступен' : undefined}
+                  onClick={() => action(approved ? 'unapprove' : 'approve')}
+                >
+                  Approve{' '}
+                  <span className="approve-indicator" aria-hidden="true">
+                    {approved ? '✓' : ''}
+                  </span>
                 </button>
                 <button disabled={busy} onClick={() => action(mr.draft ? 'ready' : 'draft')}>
                   {mr.draft ? 'Ready' : 'В draft'}
@@ -435,9 +613,24 @@ export function App() {
                 <button disabled={busy} onClick={() => action('close')}>
                   Закрыть
                 </button>
+                {workspace?.targetAhead && (
+                  <button
+                    disabled={
+                      busy || !!changed.length || workspace.pending || !!workspace.conflicts.length
+                    }
+                    onClick={() => updateSource(false)}
+                  >
+                    Влить {mr.target_branch}
+                  </button>
+                )}
                 <button
                   disabled={
-                    busy || !!changed.length || mr.draft || mr.detailed_merge_status !== 'mergeable'
+                    busy ||
+                    !!changed.length ||
+                    mr.draft ||
+                    checkingMerge ||
+                    branchConflict ||
+                    mr.detailed_merge_status !== 'mergeable'
                   }
                   onClick={() => setMergeDialog(true)}
                 >
@@ -463,17 +656,17 @@ export function App() {
                   changed={changed}
                   conflicts={workspace.conflicts}
                   disabled={busy}
-                  onSelect={(f) =>
-                    void run(async () => {
-                      await flush();
-                      setFilePath(f.path);
-                      setLine(1);
-                    })
-                  }
+                  onSelect={(f) => selectFile(f.path)}
                 />
               )}
               <div className="spacer" />
-              <button disabled={busy || javaReady} onClick={() => setTrustDialog(true)}>
+              <button
+                disabled={busy || javaReady}
+                onClick={() => {
+                  setError('');
+                  setTrustDialog(true);
+                }}
+              >
                 {javaReady ? '● Java подключена' : 'Подключить Java'}
               </button>
               <button
@@ -492,7 +685,26 @@ export function App() {
                 Отменить правки…
               </button>
             </aside>
-            <section className="code-panel">
+            <section
+              className="code-panel"
+              ref={codePanel}
+              tabIndex={unavailable ? 0 : undefined}
+              onKeyDown={(event) => {
+                if (
+                  event.target !== event.currentTarget ||
+                  !unavailable ||
+                  event.repeat ||
+                  event.altKey ||
+                  event.ctrlKey ||
+                  event.metaKey ||
+                  event.shiftKey ||
+                  (event.key !== 'PageDown' && event.key !== 'PageUp')
+                )
+                  return;
+                event.preventDefault();
+                adjacentFile(event.key === 'PageDown' ? 1 : -1);
+              }}
+            >
               <div className="file-heading">
                 {workspace?.conflicts.includes(filePath) && (
                   <button
@@ -504,7 +716,6 @@ export function App() {
                 )}
                 <span>{file?.path || 'Нет файлов'}</span>
                 <span className="spacer" />
-                <span className="muted">Было → Стало</span>
               </div>
               {file && workspace ? (
                 file.binary || file.special ? (
@@ -514,7 +725,7 @@ export function App() {
                 ) : (
                   <Suspense fallback={<div className="empty">Загрузка редактора…</div>}>
                     <Editor
-                      key={`${workspace.head}:${file.path}`}
+                      key={`${workspace.head}:${workspace.base}:${file.path}`}
                       file={file}
                       value={workspace.drafts[file.path] ?? file.after}
                       workspaceKey={workspace.key}
@@ -522,6 +733,9 @@ export function App() {
                       pending={workspace.pending || busy}
                       onChange={change}
                       onLine={setLine}
+                      entry={fileEntry}
+                      selection={fileSelection}
+                      onAdjacentFile={adjacentFile}
                     />
                   </Suspense>
                 )
@@ -664,13 +878,14 @@ export function App() {
             }}
           >
             <h2>Настройки</h2>
-            <p className="muted">Git и Java должны быть установлены в системе.</p>
+            <p className="muted">
+              Git должен быть установлен в системе. Java-сервис настраивается при первом
+              подключении.
+            </p>
             {(
               [
                 ['authorName', 'Имя автора коммита'],
                 ['authorEmail', 'Email автора коммита'],
-                ['javaHome', 'JAVA_HOME для JDT LS'],
-                ['jdtlsHome', 'Каталог Eclipse JDT LS'],
               ] as const
             ).map(([key, label]) => (
               <label key={key}>
@@ -682,15 +897,51 @@ export function App() {
               </label>
             ))}
             <label>
-              JDK проектов · по строке на версию
-              <textarea
-                placeholder={
-                  '1.8=/Library/Java/JavaVirtualMachines/jdk8/Contents/Home\n17=/path/to/jdk17\n21=/path/to/jdk21'
+              JDK проекта по умолчанию
+              <select
+                disabled={jdkLoading}
+                value={
+                  jdks.some((jdk) => jdk.home === settings.projectJdk) ? settings.projectJdk : ''
                 }
-                value={settings.projectJdks}
-                onChange={(e) => setSettings({ ...settings, projectJdks: e.target.value })}
-              />
+                onChange={async (e) => {
+                  const value = e.target.value;
+                  setJdkError('');
+                  if (value !== 'add') {
+                    setSettings({ ...settings, projectJdk: value });
+                    return;
+                  }
+                  setJdkLoading(true);
+                  try {
+                    const jdk = await api.chooseJdk();
+                    if (!jdk) return;
+                    setJdks((current) =>
+                      current.some(({ home }) => home === jdk.home) ? current : [...current, jdk],
+                    );
+                    setSettings(
+                      (current) =>
+                        current && {
+                          ...current,
+                          projectJdk: jdk.home,
+                          manualJdks: [...new Set([...(current.manualJdks ?? []), jdk.home])],
+                        },
+                    );
+                  } catch (error) {
+                    setJdkError(String(error));
+                  } finally {
+                    setJdkLoading(false);
+                  }
+                }}
+              >
+                <option value="">{jdkLoading ? 'Поиск JDK…' : 'Автоматически'}</option>
+                {jdks.map((jdk) => (
+                  <option key={jdk.home} value={jdk.home}>
+                    {[jdk.version, jdk.vendor, jdk.arch, jdk.home].filter(Boolean).join(' · ')}
+                  </option>
+                ))}
+                <option value="add">Добавить JDK</option>
+              </select>
             </label>
+            {jdkError && <p role="alert">{jdkError}</p>}
             <p className="hint">
               Если автор не указан, используется глобальный Git config. Для приватных зависимостей
               используются ~/.m2/settings.xml и настройки Gradle.
@@ -729,18 +980,21 @@ export function App() {
               e.preventDefault();
               void run(async () => {
                 await flush();
+                const previousCheck = checkingHead;
+                setCheckingHead(workspace!.head);
                 let result;
                 try {
                   result = await api.send(workspace!.key, commit);
                 } catch (error) {
+                  setCheckingHead(previousCheck);
                   setWorkspace(await api.snapshot(workspace!.key));
                   throw error;
                 }
+                setCheckingHead(result.workspace.head);
                 setWorkspace(undefined);
                 setTimeout(() => setWorkspace(result.workspace), 0);
                 setMessage(result.message);
                 setSendDialog(false);
-                await refreshMr();
               });
             }}
           >
@@ -805,21 +1059,27 @@ export function App() {
           <div className="modal">
             <h2>Подключить Java-подсказки</h2>
             <p>
-              JDT LS импортирует Maven/Gradle-проект и загрузит зависимости. Импорт Gradle может
-              выполнять код конфигурации сборки.
+              При первом подключении приложение загрузит недостающие компоненты Java-сервиса. JDT LS
+              импортирует Maven/Gradle-проект и загрузит зависимости. Импорт Gradle может выполнять
+              код конфигурации сборки.
             </p>
             <p className="muted">
               Продолжайте, если доверяете проекту. Старый Lombok может ограничивать подсказки;
               редактирование останется доступным.
             </p>
+            {busy && <p role="status">{message}</p>}
+            {error && <p role="alert">{error}</p>}
             <div className="modal-actions">
-              <button onClick={() => setTrustDialog(false)}>Отмена</button>
+              <button disabled={busy} onClick={() => setTrustDialog(false)}>
+                Отмена
+              </button>
               <button
                 className="primary"
                 disabled={busy}
                 onClick={() =>
                   void run(async () => {
                     await flush();
+                    setMessage('Подготовка Java-сервиса…');
                     const result = await api.javaStart(workspace!.key);
                     setJavaReady(result.running);
                     setMessage(result.message);

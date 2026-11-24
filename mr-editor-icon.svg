@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="512" height="512" viewBox="0 0 512 512">
+  <title>mr-editor-icon.svg</title>
+  <g id="Layer_1" data-name="Layer 1" transform="translate(50 50) scale(0.8046875)">
+    <path d="M144 0 H368 C420 0 447 0 470 15 C482 23 489 30 497 42 C512 65 512 92 512 144 V368 C512 420 512 447 497 470 C489 482 482 489 470 497 C447 512 420 512 368 512 H144 C92 512 65 512 42 497 C30 489 23 482 15 470 C0 447 0 420 0 368 V144 C0 92 0 65 15 42 C23 30 30 23 42 15 C65 0 92 0 144 0 Z" fill="#191e28"/>
+    <line x1="124" y1="129" x2="124" y2="377" fill="none" stroke="#72829f" stroke-width="16" stroke-linecap="round"/>
+    <polyline points="182.615,184.043 152.207,150.022 185.689,125.224" fill="none" stroke="#72829f" stroke-width="16" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M259 370 C259 167.977 262.811 156.677 154.047 152.08" fill="none" stroke="#72829f" stroke-width="16" stroke-linecap="round"/>
+    <g>
+      <circle cx="124" cy="129" r="18" fill="#191e28" stroke="#8f9aad" stroke-width="13"/>
+      <circle cx="124" cy="377" r="18" fill="#191e28" stroke="#8f9aad" stroke-width="13"/>
+      <circle cx="259" cy="377" r="18" fill="#191e28" stroke="#8f9aad" stroke-width="13"/>
+    </g>
+    <g>
+      <path d="M266.765 223.384 L389.216 87.388 C394.123 81.939 399.301 81.667 404.751 86.574 L434.476 113.34 C439.926 118.247 440.198 123.425 435.291 128.875 L312.84 264.87 L253 285 Z" fill="#92a6ff"/>
+      <polygon points="403.03,134.814 417.893,148.196 312.84,264.87 253,285" fill="#7589db"/>
+      <polygon points="371.818,106.71 382.965,116.747 277.912,233.421 266.765,223.384" fill="#c2ccff"/>
+      <polygon points="377.171,100.765 423.246,142.251 416.555,149.683 370.48,108.197" fill="#505b71"/>
+      <polygon points="266.765,223.384 282.596,228.219 289.207,246.282 302.809,249.11 312.84,264.87 253,285" fill="#e3cfaa"/>
+      <path d="M257.613 264.932 C260.783 271.375 265.737 275.836 272.476 278.315 L253 285 Z" fill="#414b60"/>
+    </g>
+  </g>
+</svg>

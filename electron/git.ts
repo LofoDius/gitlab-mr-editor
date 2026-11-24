@@ -10,14 +10,26 @@ export function cancelGitFetch() {
   for (const child of networkProcesses) child.kill('SIGTERM');
 }
 
+export class GitError extends Error {
+  constructor(
+    message: string,
+    readonly exitCode: number | null,
+    readonly stdout: string,
+  ) {
+    super(message);
+  }
+}
+
 export async function git(
   args: string[],
   cwd: string,
   connection?: Connection,
   raw = false,
+  options?: { indexFile?: string; input?: string },
 ): Promise<string> {
   let close = () => {};
   const env = { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_CONFIG_NOSYSTEM: '1' };
+  if (options?.indexFile) Object.assign(env, { GIT_INDEX_FILE: options.indexFile });
   // Credentials travel over a short-lived loopback channel, never in process arguments.
   if (connection) {
     const secret = randomBytes(32).toString('hex');
@@ -34,7 +46,8 @@ export async function git(
     Object.assign(env, {
       MR_CREDENTIAL_PORT: String(address.port),
       MR_CREDENTIAL_SECRET: secret,
-      GIT_ASKPASS: `/bin/sh '${askpassPath.replaceAll("'", "'\\''")}'`,
+      // Git executes this path directly, including any spaces.
+      GIT_ASKPASS: askpassPath,
       ELECTRON_RUN_AS_NODE: '1',
       MR_NODE: process.execPath,
       MR_ASKPASS_JS: path.join(__dirname, 'askpass.js'),
@@ -58,6 +71,10 @@ export async function git(
         { cwd, env, windowsHide: true },
       );
       if (args.includes('fetch')) networkProcesses.add(child);
+      child.stdin.on('error', () => {});
+      child.stdin.end(options?.input);
+      child.stdout.setEncoding('utf8');
+      child.stderr.setEncoding('utf8');
       let stdout = '',
         stderr = '';
       child.stdout.on('data', (b) => {
@@ -77,10 +94,12 @@ export async function git(
         if (code === 0) resolve(raw ? stdout : stdout.trimEnd());
         else
           reject(
-            new Error(
+            new GitError(
               (stderr || `Git завершился с кодом ${code}`)
                 .replaceAll(connection?.token || '\0', '[redacted]')
                 .slice(0, 3000),
+              code,
+              stdout,
             ),
           );
       });

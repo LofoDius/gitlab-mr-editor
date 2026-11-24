@@ -1,41 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import * as monaco from 'monaco-editor/editor/editor.api.js';
-import 'monaco-editor/features/register.all.js';
-import 'monaco-editor/languages/definitions/java/register.js';
-import 'monaco-editor/languages/definitions/xml/register.js';
-import 'monaco-editor/languages/definitions/yaml/register.js';
-import 'monaco-editor/languages/definitions/ini/register.js';
-import 'monaco-editor/languages/definitions/markdown/register.js';
-import 'monaco-editor/languages/definitions/kotlin/register.js';
-import EditorWorker from 'monaco-editor/editor/editor.worker.js?worker';
 import type { ChangedFile } from '../shared/types';
-(self as any).MonacoEnvironment = { getWorker: () => new EditorWorker() };
-monaco.editor.defineTheme('mr-dark', {
-  base: 'vs-dark',
-  inherit: true,
-  rules: [],
-  colors: {
-    'editor.background': '#181c24',
-    'editorGutter.background': '#181c24',
-    'diffEditor.insertedTextBackground': '#2c9c5630',
-    'diffEditor.removedTextBackground': '#de566130',
-  },
-});
-const language = (name: string) =>
-  ({
-    java: 'java',
-    ts: 'typescript',
-    tsx: 'typescript',
-    js: 'javascript',
-    json: 'json',
-    xml: 'xml',
-    yml: 'yaml',
-    yaml: 'yaml',
-    md: 'markdown',
-    kt: 'kotlin',
-    gradle: 'groovy',
-    properties: 'ini',
-  })[name.split('.').pop() || ''] || 'plaintext';
+import { editorScrollbar, language, monaco } from './monaco';
 const toRange = (r: any): monaco.IRange => ({
   startLineNumber: r.start.line + 1,
   startColumn: r.start.character + 1,
@@ -51,6 +16,9 @@ export function Editor({
   pending,
   onChange,
   onLine,
+  entry,
+  selection,
+  onAdjacentFile,
 }: {
   file: ChangedFile;
   value: string;
@@ -59,17 +27,28 @@ export function Editor({
   pending?: boolean;
   onChange: (value: string) => void;
   onLine: (line: number) => void;
+  entry?: -1 | 1;
+  selection: number;
+  onAdjacentFile: (direction: -1 | 1) => void;
 }) {
   const host = useRef<HTMLDivElement>(null),
     callback = useRef(onChange),
-    lineCallback = useRef(onLine);
+    lineCallback = useRef(onLine),
+    adjacentFile = useRef(onAdjacentFile);
+  const initialEntry = useRef(entry);
+  adjacentFile.current = onAdjacentFile;
   const [definition, setDefinition] = useState<{ uri: string; content: string; line: number }>();
   const instance = useRef<monaco.editor.IStandaloneDiffEditor | null>(null);
+  useEffect(() => {
+    instance.current?.getModifiedEditor().focus();
+  }, [selection]);
   const readonly = !!pending || file.status === 'D' || file.binary || !!file.special;
   const readonlyRef = useRef(readonly);
   readonlyRef.current = readonly;
   useEffect(() => {
     instance.current?.updateOptions({ readOnly: readonly });
+    if (readonly)
+      host.current?.querySelector<HTMLButtonElement>('.revert-change')?.setAttribute('hidden', '');
   }, [readonly]);
   callback.current = onChange;
   lineCallback.current = onLine;
@@ -86,9 +65,11 @@ export function Editor({
       const modified = monaco.editor.createModel(value, language(file.path), monaco.Uri.parse(uri));
       const editor = monaco.editor.createDiffEditor(host.current!, {
         theme: 'mr-dark',
+        scrollbar: editorScrollbar,
         automaticLayout: true,
         renderSideBySide: true,
         renderGutterMenu: false,
+        renderMarginRevertIcon: false,
         useInlineViewWhenSpaceIsLimited: false,
         renderSideBySideInlineBreakpoint: 0,
         originalEditable: false,
@@ -101,13 +82,180 @@ export function Editor({
         diffWordWrap: 'off',
       });
       instance.current = editor;
+      const container = host.current!;
+      const right = editor.getModifiedEditor();
+      const hint = document.createElement('div');
+      hint.className = 'diff-boundary';
+      hint.setAttribute('role', 'status');
+      hint.hidden = true;
+      container.append(hint);
+      let boundary: -1 | 1 | undefined;
+      let hintTimer: ReturnType<typeof setTimeout> | undefined;
+      const clearBoundary = () => {
+        clearTimeout(hintTimer);
+        boundary = undefined;
+        hint.hidden = true;
+      };
+      const revert = document.createElement('button');
+      revert.className = 'revert-change';
+      revert.textContent = 'Revert';
+      revert.type = 'button';
+      revert.hidden = true;
+      container.append(revert);
+      let hovered: monaco.editor.ILineChange | undefined;
+      let diffReady = false;
+      const pendingNavigation: (-1 | 1)[] = [];
+      const hideRevert = () => {
+        hovered = undefined;
+        revert.hidden = true;
+      };
+      const changedBlocks = () =>
+        (editor.getLineChanges() ?? []).map((change) => {
+          const start = Math.min(
+            modified.getLineCount(),
+            change.modifiedStartLineNumber + (change.modifiedEndLineNumber ? 0 : 1),
+          );
+          return { start, end: Math.max(start, change.modifiedEndLineNumber) };
+        });
+      const goToLine = (line: number) => {
+        right.setPosition({ lineNumber: line, column: 1 });
+        right.revealLineInCenterIfOutsideViewport(line, monaco.editor.ScrollType.Immediate);
+      };
+      const navigate = (direction: -1 | 1) => {
+        hideRevert();
+        const blocks = changedBlocks();
+        if (!blocks.length || boundary === direction) {
+          clearBoundary();
+          adjacentFile.current(direction);
+          return true;
+        }
+        clearBoundary();
+        const position = right.getPosition()?.lineNumber ?? 1;
+        const next =
+          direction === 1
+            ? blocks.find(({ start }) => start > position)
+            : [...blocks].reverse().find(({ end }) => end < position);
+        if (next) {
+          goToLine(next.start);
+          right.focus();
+          return;
+        }
+        const edge = (direction === 1 ? blocks.at(-1)! : blocks[0]).start;
+        right.revealLineInCenterIfOutsideViewport(edge);
+        boundary = direction;
+        hintTimer = setTimeout(() => {
+          hint.textContent =
+            direction === 1 ? 'Это последнее изменение в файле' : 'Это первое изменение в файле';
+          hint.style.top = `${Math.max(0, right.getTopForLineNumber(edge, true) - right.getScrollTop() - 32)}px`;
+          hint.hidden = false;
+          hintTimer = setTimeout(() => {
+            hint.hidden = true;
+          }, 3000);
+        }, 220);
+      };
+      const moveBetweenChanges = (event: KeyboardEvent) => {
+        if (
+          (event.key !== 'PageDown' && event.key !== 'PageUp') ||
+          event.altKey ||
+          event.ctrlKey ||
+          event.metaKey ||
+          event.shiftKey
+        )
+          return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (event.repeat) return;
+        const direction = event.key === 'PageDown' ? 1 : -1;
+        if (diffReady) navigate(direction);
+        else pendingNavigation.push(direction);
+      };
+      container.addEventListener('keydown', moveBetweenChanges, true);
+      container.addEventListener('mouseleave', hideRevert);
+      revert.onmousedown = (event) => event.preventDefault();
+      revert.onclick = () => {
+        if (!hovered || readonlyRef.current || !diffReady) return;
+        const {
+          originalStartLineNumber,
+          originalEndLineNumber,
+          modifiedStartLineNumber,
+          modifiedEndLineNumber,
+        } = hovered;
+        const eol = modified.getEOL();
+        const replacement = originalEndLineNumber
+          ? original.getLinesContent().slice(originalStartLineNumber - 1, originalEndLineNumber)
+          : [];
+        const hasNextLine = modifiedEndLineNumber < modified.getLineCount();
+        const end = hasNextLine
+          ? new monaco.Position(modifiedEndLineNumber + 1, 1)
+          : modified.getFullModelRange().getEndPosition();
+        // When removing an insertion at EOF, remove its leading line break as well.
+        const start =
+          !replacement.length && !hasNextLine && modifiedStartLineNumber > 1
+            ? new monaco.Position(
+                modifiedStartLineNumber - 1,
+                modified.getLineMaxColumn(modifiedStartLineNumber - 1),
+              )
+            : new monaco.Position(modifiedStartLineNumber, 1);
+        right.pushUndoStop();
+        right.executeEdits('revert-change', [
+          {
+            range: monaco.Range.fromPositions(start, end),
+            text: replacement.join(eol) + (hasNextLine && replacement.length ? eol : ''),
+          },
+        ]);
+        right.pushUndoStop();
+        right.focus();
+      };
+      const diffSubscriptions = [
+        modified.onDidChangeContent(() => {
+          clearBoundary();
+          diffReady = false;
+          hideRevert();
+          callback.current(modified.getValue(undefined, true));
+        }),
+        right.onDidChangeCursorPosition((e) => {
+          clearBoundary();
+          lineCallback.current(e.position.lineNumber);
+        }),
+        right.onMouseDown(clearBoundary),
+        editor.onDidUpdateDiff(() => {
+          diffReady = true;
+          hideRevert();
+          const direction = initialEntry.current;
+          if (direction) {
+            initialEntry.current = undefined;
+            const blocks = changedBlocks();
+            const block = direction === 1 ? blocks[0] : blocks.at(-1);
+            const line = block?.start ?? (direction === 1 ? 1 : modified.getLineCount());
+            goToLine(line);
+            lineCallback.current(line);
+            if (document.activeElement === document.body) right.focus();
+          }
+          for (const direction of pendingNavigation.splice(0)) {
+            if (navigate(direction)) break;
+          }
+        }),
+        right.onDidScrollChange(hideRevert),
+        editor.getOriginalEditor().onMouseMove(hideRevert),
+        right.onMouseMove(({ target }) => {
+          const line = target.position?.lineNumber;
+          if (!line || !diffReady || readonlyRef.current) return hideRevert();
+          const change = editor
+            .getLineChanges()
+            ?.find(
+              (block) =>
+                line >= block.modifiedStartLineNumber && line <= block.modifiedEndLineNumber,
+            );
+          if (!change) return hideRevert();
+          const top = right.getTopForLineNumber(line) - right.getScrollTop();
+          if (top < 0) return hideRevert();
+          hovered = change;
+          revert.style.top = `${top}px`;
+          revert.hidden = false;
+        }),
+      ];
       editor.setModel({ original, modified });
-      const changes = modified.onDidChangeContent(() =>
-        callback.current(modified.getValue(undefined, true)),
-      );
-      const cursor = editor
-        .getModifiedEditor()
-        .onDidChangeCursorPosition((e) => lineCallback.current(e.position.lineNumber));
+      right.focus();
       let version = 1;
       const notify = (method: string, params: unknown) =>
         window.api.lspNotify(method, params).catch(() => {});
@@ -291,8 +439,12 @@ export function Editor({
         unsubscribe();
         if (javaReady) void notify('textDocument/didClose', { textDocument: { uri } });
         subscriptions.forEach((s) => s.dispose());
-        changes.dispose();
-        cursor.dispose();
+        diffSubscriptions.forEach((s) => s.dispose());
+        container.removeEventListener('keydown', moveBetweenChanges, true);
+        container.removeEventListener('mouseleave', hideRevert);
+        clearBoundary();
+        hint.remove();
+        revert.remove();
         editor.setModel(null);
         editor.dispose();
         instance.current = null;

@@ -2,7 +2,8 @@ import { mkdir, readFile, writeFile, rename, lstat, realpath } from 'node:fs/pro
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
-import { git } from './git.js';
+import { git, GitError } from './git.js';
+import { prepareConflicts, type ResolveConflicts } from './conflicts.js';
 import { GitLab } from './gitlab.js';
 import type { Workspace, Settings, ChangedFile } from '../shared/types.js';
 
@@ -13,6 +14,7 @@ interface Session {
   source: number;
   branch: string;
   target: string;
+  targetHead?: string;
   head: string;
   base: string;
   drafts: Record<string, string>;
@@ -32,6 +34,7 @@ export function safeRelative(value: string) {
   return value;
 }
 export class Workspaces {
+  private preloads = new Map<number, Promise<string>>();
   private sessions = new Map<string, Session>();
   private busy = new Set<string>();
   private fileCache = new Map<string, ChangedFile[]>();
@@ -75,6 +78,38 @@ export class Workspaces {
       this.busy.delete(key);
     }
   }
+  private repositoryUrl(value: string) {
+    const url = new URL(value);
+    if (
+      url.origin !== new URL(this.api.connection.server).origin ||
+      url.username ||
+      url.password ||
+      url.protocol !== 'https:'
+    )
+      throw new Error('Git URL должен принадлежать подключённому серверу.');
+    return value;
+  }
+  preload(project: number) {
+    const active = this.preloads.get(project);
+    if (active) return active;
+    const task = (async () => {
+      const repo = await this.api.project(project);
+      const url = this.repositoryUrl(repo.http_url_to_repo);
+      const key = createHash('sha256').update(url).digest('hex');
+      const cache = path.join(this.root, 'projects', key + '.git');
+      await mkdir(path.dirname(cache), { recursive: true });
+      await git(['init', '--bare', '--initial-branch=preloaded', cache], this.root);
+      await git(
+        ['--git-dir', cache, 'fetch', '--no-tags', url, '+HEAD:refs/heads/preloaded'],
+        this.root,
+        this.api.connection,
+      );
+      return cache;
+    })();
+    this.preloads.set(project, task);
+    void task.catch(() => this.preloads.delete(project));
+    return task;
+  }
   async open(project: number, iid: number): Promise<Workspace> {
     const key = createHash('sha256')
       .update(`${this.api.connection.server}/${project}/${iid}`)
@@ -83,25 +118,29 @@ export class Workspaces {
     return this.exclusive(key, async () => {
       const dir = this.directory(key);
       await mkdir(dir, { recursive: true });
+      const mr = await this.api.mr(project, iid);
       try {
         const existing = await this.session(key);
-        if (!Object.keys(existing.drafts).length && !existing.pending) {
+        if (mr.source_project_id !== existing.source || mr.source_branch !== existing.branch)
+          throw new Error('Исходная ветка МРа изменилась.');
+        const clean = !Object.keys(existing.drafts).length && !existing.pending;
+        if (clean) {
           await git(
             ['fetch', 'origin', `refs/heads/${existing.branch}`],
             this.tree(key),
             this.api.connection,
           );
-          existing.head = await git(['rev-parse', 'FETCH_HEAD'], this.tree(key));
-          await git(['reset', '--hard', existing.head], this.tree(key));
-          await git(
-            ['fetch', 'target', `refs/heads/${existing.target}`],
-            this.tree(key),
-            this.api.connection,
-          );
-          existing.base = await git(['merge-base', existing.head, 'FETCH_HEAD'], this.tree(key));
-          await this.persist(existing);
-        } else
+          const head = await git(['rev-parse', 'FETCH_HEAD'], this.tree(key));
+          const targetHead = await this.fetchTarget(existing, mr.target_branch);
+          const base = await git(['merge-base', head, targetHead], this.tree(key));
+          await git(['reset', '--hard', head], this.tree(key));
+          existing.head = head;
+          existing.base = base;
+        } else {
+          await this.fetchTarget(existing, mr.target_branch);
           this.status('Восстановлен черновик. Актуальность ветки будет проверена перед отправкой.');
+        }
+        await this.persist(existing);
         for (const [filename, content] of Object.entries(existing.drafts)) {
           await writeFile(await this.file(key, filename, true), content);
         }
@@ -109,24 +148,22 @@ export class Workspaces {
       } catch (e) {
         if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
       }
-      const mr = await this.api.mr(project, iid);
       if (!mr.source_project_id || !mr.diff_refs?.base_sha)
         throw new Error('Исходная ветка удалена или diff ещё не готов.');
       const source = await this.api.project(mr.source_project_id);
       const target = await this.api.project(project);
-      for (const repo of [source, target]) {
-        const url = new URL(repo.http_url_to_repo);
-        if (
-          url.origin !== new URL(this.api.connection.server).origin ||
-          url.username ||
-          url.password ||
-          url.protocol !== 'https:'
-        )
-          throw new Error('Git URL должен принадлежать подключённому серверу.');
-      }
+      for (const repo of [source, target]) this.repositoryUrl(repo.http_url_to_repo);
       this.status('Загрузка репозитория…');
       const cache = path.join(dir, 'repository.git');
-      await git(['init', '--bare', cache], dir);
+      const preloaded = await this.preloads.get(project)?.catch(() => undefined);
+      const cacheExists = await lstat(cache).catch((error) => {
+        if (error.code !== 'ENOENT') throw error;
+      });
+      if (preloaded && !cacheExists) {
+        await git(['clone', '--bare', preloaded, cache], dir);
+      } else {
+        await git(['init', '--bare', cache], dir);
+      }
       for (const [name, url] of [
         ['origin', source.http_url_to_repo],
         ['target', target.http_url_to_repo],
@@ -146,7 +183,8 @@ export class Workspaces {
         dir,
         this.api.connection,
       );
-      const base = await git(['--git-dir', cache, 'merge-base', head, 'FETCH_HEAD'], dir);
+      const targetHead = await git(['--git-dir', cache, 'rev-parse', 'FETCH_HEAD'], dir);
+      const base = await git(['--git-dir', cache, 'merge-base', head, targetHead], dir);
       await git(['--git-dir', cache, 'worktree', 'add', '--detach', this.tree(key), head], dir);
       const session: Session = {
         key,
@@ -155,6 +193,7 @@ export class Workspaces {
         source: source.id,
         branch: mr.source_branch,
         target: mr.target_branch,
+        targetHead,
         head,
         base,
         drafts: {},
@@ -164,6 +203,131 @@ export class Workspaces {
       this.sessions.set(key, session);
       await this.persist(session);
       return this.snapshot(key);
+    });
+  }
+  private async fetchTarget(s: Session, branch = s.target) {
+    const cwd = this.tree(s.key);
+    await git(['fetch', 'target', `refs/heads/${branch}`], cwd, this.api.connection);
+    s.targetHead = await git(['rev-parse', 'FETCH_HEAD'], cwd);
+    s.target = branch;
+    return s.targetHead;
+  }
+  private async targetAhead(s: Session) {
+    if (!s.targetHead) return false;
+    return (
+      (await git(['rev-list', '--count', `${s.head}..${s.targetHead}`], this.tree(s.key))) !== '0'
+    );
+  }
+  async refreshTarget(key: string) {
+    return this.exclusive(key, async () => {
+      const s = await this.session(key);
+      await this.fetchTarget(s);
+      await this.persist(s);
+      return this.targetAhead(s);
+    });
+  }
+  async mergeTarget(key: string, resolve?: ResolveConflicts, conflictOnly = false) {
+    return this.exclusive(key, async () => {
+      const s = await this.session(key);
+      const cwd = this.tree(key);
+      const checkWorkspace = async () => {
+        if (s.pending || s.conflicts.length || Object.keys(s.drafts).length)
+          throw new Error('Сначала отправьте или отмените локальные правки.');
+        if (await git(['status', '--porcelain', '--untracked-files=no'], cwd))
+          throw new Error('В рабочей копии есть несохранённые изменения.');
+      };
+      const fetchHeads = async () => {
+        await checkWorkspace();
+        const mr = await this.api.mr(s.project, s.iid);
+        if (
+          mr.state !== 'opened' ||
+          mr.source_branch !== s.branch ||
+          mr.source_project_id !== s.source ||
+          mr.target_branch !== s.target ||
+          mr.target_project_id !== s.project
+        )
+          throw new Error('МР закрыт или его ветки изменились.');
+        this.status(`Проверка веток ${s.branch} и ${s.target}…`);
+        await git(['fetch', 'origin', `refs/heads/${s.branch}`], cwd, this.api.connection);
+        const sourceHead = await git(['rev-parse', 'FETCH_HEAD'], cwd);
+        if (sourceHead !== s.head) throw new Error('Исходная ветка обновилась. Переоткройте МР.');
+        return { sourceHead, targetHead: await this.fetchTarget(s) };
+      };
+      const { sourceHead, targetHead } = await fetchHeads();
+      const publish = async (head: string) => {
+        this.status(`Отправка обновлённой ветки ${s.branch}…`);
+        await git(['push', 'origin', `${head}:refs/heads/${s.branch}`], cwd, this.api.connection);
+        await git(['reset', '--hard', head], cwd);
+        s.head = head;
+        s.base = targetHead;
+        await this.persist(s);
+        return this.snapshot(key);
+      };
+      const commitTree = (tree: string) => {
+        const settings = this.settings();
+        const authorArgs = [
+          ...(settings.authorName ? ['-c', `user.name=${settings.authorName}`] : []),
+          ...(settings.authorEmail ? ['-c', `user.email=${settings.authorEmail}`] : []),
+        ];
+        return git(
+          [
+            ...authorArgs,
+            '-c',
+            'commit.gpgsign=false',
+            'commit-tree',
+            tree,
+            '-p',
+            sourceHead,
+            '-p',
+            targetHead,
+            '-m',
+            `Merge ${s.target} into ${s.branch}`,
+          ],
+          cwd,
+        );
+      };
+      const base = await git(['merge-base', sourceHead, targetHead], cwd);
+      const noConflict = () => {
+        if (conflictOnly) throw new Error('Между ветками больше нет конфликтов.');
+      };
+      if (base === targetHead) {
+        noConflict();
+        await this.persist(s);
+        return this.snapshot(key);
+      }
+      if (base === sourceHead) {
+        noConflict();
+        return publish(targetHead);
+      }
+      let tree: string;
+      try {
+        tree = (
+          await git(
+            ['merge-tree', '--write-tree', '-z', sourceHead, targetHead],
+            cwd,
+            undefined,
+            true,
+          )
+        )
+          .split('\0')[0]
+          .trimEnd();
+      } catch (error) {
+        if (!(error instanceof GitError) || error.exitCode !== 1) throw error;
+        if (!resolve) throw new Error(`Конфликт веток ${s.branch} и ${s.target}.`);
+        const plan = await prepareConflicts(cwd, error.stdout);
+        return resolve(
+          { sourceBranch: s.branch, targetBranch: s.target, files: plan.files },
+          async (choices) => {
+            if ((await fetchHeads()).targetHead !== targetHead)
+              throw new Error(
+                'Целевая ветка обновилась. Закройте окно и откройте конфликты заново.',
+              );
+            return publish(await commitTree(await plan.resolvedTree(choices)));
+          },
+        );
+      }
+      noConflict();
+      return publish(await commitTree(tree));
     });
   }
   async file(key: string, relative: string, allowMissing = false) {
@@ -249,6 +413,7 @@ export class Workspaces {
       conflicts: [...s.conflicts],
       trusted: s.trusted,
       pending: !!s.pending,
+      targetAhead: await this.targetAhead(s),
     };
   }
   async draft(key: string, filename: string, content: string) {

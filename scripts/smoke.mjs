@@ -17,6 +17,15 @@ try {
   const settings = await page.evaluate(() => window.api.settings());
   if (settings.server !== 'https://gitlab.com' || errors.length)
     throw new Error(JSON.stringify({ settings, errors }));
+  const descriptionError = await page.evaluate(async () => {
+    try {
+      await window.api.openDescription(1, 1, 'team/project');
+    } catch (error) {
+      return String(error);
+    }
+  });
+  if (!descriptionError?.includes('Сначала подключитесь к GitLab.'))
+    throw new Error(`Unexpected openDescription IPC result: ${descriptionError}`);
   console.log('Packaged frontend and sandboxed preload IPC: OK');
 } finally {
   await app.close();

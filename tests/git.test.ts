@@ -74,7 +74,14 @@ async function fixture() {
     }),
   );
   const api = new GitLab({ server: settings.server, token: 'not-a-real-token' });
-  api.mr = async () => ({ state: 'opened', source_branch: 'agent', source_project_id: 1 }) as any;
+  api.mr = async () =>
+    ({
+      state: 'opened',
+      source_branch: 'agent',
+      source_project_id: 1,
+      target_branch: 'main',
+      target_project_id: 1,
+    }) as any;
   // Local remotes do not invoke askpass or require network access.
   const ws = new Workspaces(
     wsRoot,
@@ -84,6 +91,73 @@ async function fixture() {
   );
   return { ws, key, root, remote, seed, tree, after, base, head };
 }
+test('merging the target updates only the source and refreshes the diff base', async () => {
+  const f = await fixture();
+  assert.equal(await f.ws.refreshTarget(f.key), false);
+  await git(['checkout', 'main'], f.seed);
+  await writeFile(path.join(f.seed, 'Target.java'), 'class Target {}\n');
+  await git(['add', 'Target.java'], f.seed);
+  await git(['commit', '-m', 'target change'], f.seed);
+  await git(['push', 'origin', 'main'], f.seed);
+  const targetHead = await git(['rev-parse', 'HEAD'], f.seed);
+  assert.equal(await f.ws.refreshTarget(f.key), true);
+
+  const next = await f.ws.mergeTarget(f.key);
+  assert.equal(next.base, targetHead);
+  assert.equal(next.targetAhead, false);
+  assert.deepEqual(
+    next.files.map((file) => file.path),
+    ['Hello.java'],
+  );
+  assert.equal(await git(['rev-parse', 'HEAD^1'], f.tree), f.head);
+  assert.equal(await git(['rev-parse', 'HEAD^2'], f.tree), targetHead);
+  assert.equal(await git(['--git-dir', f.remote, 'rev-parse', 'main'], f.root), targetHead);
+  assert.equal(await git(['--git-dir', f.remote, 'rev-parse', 'agent'], f.root), next.head);
+});
+test('a target conflict leaves the source branch and worktree intact', async () => {
+  const f = await fixture();
+  await git(['checkout', 'main'], f.seed);
+  await writeFile(path.join(f.seed, 'Hello.java'), f.after.replace('a = 3', 'a = 4'));
+  await git(['commit', '-am', 'conflicting target change'], f.seed);
+  await git(['push', 'origin', 'main'], f.seed);
+
+  await assert.rejects(f.ws.mergeTarget(f.key), /Конфликт веток/);
+  const cancelled = await f.ws.mergeTarget(
+    f.key,
+    async (details) => {
+      assert.equal(details.files[0].path, 'Hello.java');
+      assert.match(details.files[0].baseText!, /a = 1/);
+      return null;
+    },
+    true,
+  );
+  assert.equal(cancelled, null);
+  assert.equal(await git(['--git-dir', f.remote, 'rev-parse', 'agent'], f.root), f.head);
+  assert.equal(await git(['status', '--porcelain'], f.tree), '');
+  assert.equal(await readFile(path.join(f.tree, 'Hello.java'), 'utf8'), f.after);
+
+  const resolved = f.after.replace('a = 3', 'a = 9');
+  const next = await f.ws.mergeTarget(
+    f.key,
+    async (_details, apply) => {
+      await assert.rejects(
+        apply([
+          { path: 'Hello.java', choice: 'edit', text: '<<<<<<< HEAD\n=======\n>>>>>>> main\n' },
+        ]),
+        /маркеры конфликта/,
+      );
+      assert.equal(await git(['--git-dir', f.remote, 'rev-parse', 'agent'], f.root), f.head);
+      return apply([{ path: 'Hello.java', choice: 'edit', text: resolved }]);
+    },
+    true,
+  );
+  assert.equal(next?.files[0].after, resolved);
+  assert.equal(await git(['rev-parse', 'HEAD^1'], f.tree), f.head);
+  assert.equal(
+    await git(['rev-parse', 'HEAD^2'], f.tree),
+    await git(['rev-parse', 'main'], f.seed),
+  );
+});
 test('snapshot preserves final newlines; drafts survive restart; push creates exactly one commit', async () => {
   const f = await fixture();
   assert.equal((await f.ws.snapshot(f.key)).files[0].after, f.after);

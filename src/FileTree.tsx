@@ -5,6 +5,20 @@ interface Directory {
   directories: Map<string, Directory>;
   files: ChangedFile[];
 }
+export function filesInTreeOrder(files: ChangedFile[]) {
+  return [...files].sort((a, b) => {
+    const left = a.path.split('/');
+    const right = b.path.split('/');
+    for (let i = 0; i < Math.min(left.length, right.length); i++) {
+      const leftDirectory = i < left.length - 1;
+      const rightDirectory = i < right.length - 1;
+      if (leftDirectory !== rightDirectory) return leftDirectory ? -1 : 1;
+      const order = left[i].localeCompare(right[i]);
+      if (order) return order;
+    }
+    return 0;
+  });
+}
 export function FileTree({
   files,
   selected,

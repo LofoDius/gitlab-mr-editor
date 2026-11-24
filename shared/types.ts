@@ -11,7 +11,16 @@ export interface Settings {
   javaHome: string;
   jdtlsHome: string;
   projectJdks: string;
+  projectJdk?: string;
+  manualJdks?: string[];
   lastProject?: number;
+}
+export interface Jdk {
+  home: string;
+  version: string;
+  major: number;
+  vendor?: string;
+  arch?: string;
 }
 export interface User {
   id: number;
@@ -25,6 +34,14 @@ export interface Project {
   path_with_namespace: string;
   http_url_to_repo: string;
   starred?: boolean;
+}
+export interface MrDescription {
+  title: string;
+  markdown: string;
+  html?: string;
+  mrUrl: string;
+  projectUrl: string;
+  error?: string;
 }
 export interface MergeRequest {
   id: number;
@@ -42,6 +59,8 @@ export interface MergeRequest {
   web_url: string;
   updated_at: string;
   detailed_merge_status: string;
+  has_conflicts?: boolean;
+  approvedBy?: number[];
   squash: boolean;
   head_pipeline?: { status: string; web_url: string };
   diff_refs?: { base_sha: string; head_sha: string; start_sha: string };
@@ -66,7 +85,22 @@ export interface Workspace {
   conflicts: string[];
   trusted: boolean;
   pending?: boolean;
+  targetAhead?: boolean;
 }
+export interface BranchConflictFile {
+  path: string;
+  source: { text?: string } | null;
+  target: { text?: string } | null;
+  editable: boolean;
+  baseText?: string;
+}
+export interface BranchConflicts {
+  sourceBranch: string;
+  targetBranch: string;
+  files: BranchConflictFile[];
+}
+export type ConflictResolution =
+  { path: string; choice: 'source' | 'target' } | { path: string; choice: 'edit'; text: string };
 export interface Note {
   id: number;
   body: string;
@@ -88,8 +122,15 @@ export interface JavaStatus {
   running: boolean;
   message: string;
 }
+export interface Page<T> {
+  rows: T[];
+  hasNext: boolean;
+}
+
 export interface Api {
   settings(): Promise<Settings>;
+  listJdks(): Promise<Jdk[]>;
+  chooseJdk(): Promise<Jdk | null>;
   cancelOperation(): Promise<void>;
   closeReady(): Promise<void>;
   onBeforeClose(callback: () => void): () => void;
@@ -97,15 +138,24 @@ export interface Api {
   restore(): Promise<User | null>;
   disconnect(): Promise<void>;
   saveSettings(settings: Settings): Promise<void>;
-  projects(search: string, page: number): Promise<Project[]>;
+  projects(search: string, page: number): Promise<Page<Project>>;
   project(id: number): Promise<Project>;
-  mrs(project: number, page: number, state: string): Promise<MergeRequest[]>;
+  mrs(project: number, page: number, state: string): Promise<Page<MergeRequest>>;
   mr(project: number, iid: number): Promise<MergeRequest>;
+  preloadProject(project: number): Promise<void>;
   open(project: number, iid: number): Promise<Workspace>;
   snapshot(key: string): Promise<Workspace>;
   draft(key: string, path: string, content: string): Promise<void>;
   discard(key: string): Promise<Workspace>;
   send(key: string, message: string): Promise<{ workspace: Workspace; message: string }>;
+  refreshTarget(key: string): Promise<boolean>;
+  mergeTarget(key: string): Promise<Workspace | null>;
+  openConflict(key: string): Promise<Workspace | null>;
+  conflictDetails(): Promise<BranchConflicts>;
+  submitConflicts(resolutions: ConflictResolution[]): Promise<void>;
+  closeConflicts(): Promise<void>;
+  openDescription(project: number, iid: number, projectPath: string): Promise<void>;
+  descriptionDetails(): Promise<MrDescription>;
   discussions(project: number, iid: number): Promise<Discussion[]>;
   comment(
     project: number,

@@ -22,16 +22,25 @@ test('GitLab pagination, starred ordering, token header and sanitized API errors
       queueMicrotask(() => {
         const response = new EventEmitter() as any;
         response.statusCode = status;
+        response.headers = url.includes('starred=true')
+          ? { 'x-next-page': '4' }
+          : url.includes('/merge_requests?') && url.includes('page=1')
+            ? {
+                link: '<https://git.example.test/api/v4/projects/1/merge_requests?page=2>; rel="next"',
+              }
+            : { 'x-next-page': '' };
         response.setEncoding = () => {};
         callback(response);
         let body: unknown;
         if (status !== 200) body = { message: 'failure token-secret' };
+        else if (url.endsWith('/markdown')) body = { html: '<p><strong>Change</strong></p>' };
         else if (url.includes('starred=true')) body = [{ id: 2, name: 'Starred' }];
         else if (url.includes('/projects?'))
           body = [
             { id: 1, name: 'Other' },
             { id: 2, name: 'Starred' },
           ];
+        else if (url.includes('/merge_requests?')) body = [{ id: 1, iid: 42 }];
         else body = { id: 1, username: 'alice' };
         response.emit('data', JSON.stringify(body));
         response.emit('end');
@@ -43,7 +52,7 @@ test('GitLab pagination, starred ordering, token header and sanitized API errors
     const api = new GitLab({ server: 'https://git.example.test', token: 'token-secret' });
     const projects = await api.projects('a & b', 3);
     assert.deepEqual(
-      projects.map((p) => [p.id, !!p.starred]),
+      projects.rows.map((p) => [p.id, !!p.starred]),
       [
         [2, true],
         [1, false],
@@ -56,6 +65,20 @@ test('GitLab pagination, starred ordering, token header and sanitized API errors
           c.options.headers['PRIVATE-TOKEN'] === 'token-secret' && !c.url.includes('token-secret'),
       ),
     );
+    assert.equal(projects.hasNext, true);
+    assert.equal((await api.mrs(1, 1, 'opened')).hasNext, true);
+    assert.equal((await api.mrs(1, 2, 'opened')).hasNext, false);
+    assert.deepEqual(await api.markdown('**Change**', 'group/project'), {
+      html: '<p><strong>Change</strong></p>',
+    });
+    const render = calls.at(-1)!;
+    assert.equal(render.url, 'https://git.example.test/api/v4/markdown');
+    assert.equal(render.options.method, 'POST');
+    assert.deepEqual(JSON.parse(render.body), {
+      text: '**Change**',
+      gfm: true,
+      project: 'group/project',
+    });
     status = 403;
     await assert.rejects(api.user(), (error) => {
       assert.match(String(error), /HTTP 403/);

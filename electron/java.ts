@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import { readdir, mkdir, access } from 'node:fs/promises';
+import { readdir, mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
@@ -8,28 +8,48 @@ import {
   StreamMessageWriter,
   type MessageConnection,
 } from 'vscode-jsonrpc/node';
+import { JavaTools, resolveJavaRuntimes, findServerConfig } from './java-tools.js';
 import type { Settings } from '../shared/types.js';
+
+async function findLombok(serverHome: string) {
+  if (!path.isAbsolute(serverHome)) return undefined;
+  const directory = path.join(serverHome, 'plugins');
+  const plugins = await readdir(directory).catch(() => []);
+  const jar = plugins.find((file) => /lombok.*\.jar$/.test(file));
+  return jar ? path.join(directory, jar) : undefined;
+}
 
 export class JavaService {
   private child?: ChildProcess;
   private connection?: MessageConnection;
-  constructor(private emit: (method: string, params: unknown) => void) {}
+  private generation = 0;
+  constructor(
+    private emit: (method: string, params: unknown) => void,
+    private tools: JavaTools,
+  ) {}
   async start(root: string, settings: Settings, metadata: string) {
     this.stop();
-    if (!settings.jdtlsHome) throw new Error('Укажите каталог установленного JDT LS в настройках.');
-    const plugins = await readdir(path.join(settings.jdtlsHome, 'plugins'));
+    const generation = this.generation;
+    const { jdks, runtimes } = await resolveJavaRuntimes(settings);
+    const [serverHome, java] = await Promise.all([this.tools.server(), this.tools.runtime(jdks)]);
+    const plugins = await readdir(path.join(serverHome, 'plugins'));
     const launcher = plugins.find((p) => /^org\.eclipse\.equinox\.launcher_.*\.jar$/.test(p));
     if (!launcher) throw new Error('В каталоге JDT LS не найден launcher.');
-    await mkdir(metadata, { recursive: true });
-    const java = settings.javaHome
-      ? path.join(settings.javaHome, 'bin', process.platform === 'win32' ? 'java.exe' : 'java')
-      : 'java';
-    const lombok = plugins.find((p) => /lombok.*\.jar$/.test(p));
+    const configuration = path.join(metadata, 'configuration', path.basename(serverHome));
+    await mkdir(configuration, { recursive: true });
+    const sharedConfiguration = await findServerConfig(serverHome);
+    const lombok = (await findLombok(serverHome)) ?? (await findLombok(settings.jdtlsHome));
+    if (generation !== this.generation) throw new Error('Запуск Java-сервиса отменён.');
+    const javaConfig = this.config(runtimes);
     const args = [
       '-Declipse.application=org.eclipse.jdt.ls.core.id1',
       '-Dosgi.bundles.defaultStartLevel=4',
       '-Declipse.product=org.eclipse.jdt.ls.core.product',
       '-Dlog.protocol=false',
+      '-Dosgi.checkConfiguration=true',
+      `-Dosgi.sharedConfiguration.area=${pathToFileURL(sharedConfiguration).href}`,
+      '-Dosgi.sharedConfiguration.area.readOnly=true',
+      '-Dosgi.configuration.cascaded=true',
       '-Xmx1G',
       '--add-modules=ALL-SYSTEM',
       '--add-opens',
@@ -37,21 +57,12 @@ export class JavaService {
       '--add-opens',
       'java.base/java.lang=ALL-UNNAMED',
     ];
-    if (lombok) args.push(`-javaagent:${path.join(settings.jdtlsHome, 'plugins', lombok)}`);
-    const config =
-      process.platform === 'darwin'
-        ? process.arch === 'arm64'
-          ? 'config_mac_arm'
-          : 'config_mac'
-        : process.platform === 'win32'
-          ? 'config_win'
-          : 'config_linux';
-    await access(path.join(settings.jdtlsHome, config));
+    if (lombok) args.push(`-javaagent:${lombok}`);
     args.push(
       '-jar',
-      path.join(settings.jdtlsHome, 'plugins', launcher),
+      path.join(serverHome, 'plugins', launcher),
       '-configuration',
-      path.join(settings.jdtlsHome, config),
+      configuration,
       '-data',
       metadata,
     );
@@ -60,7 +71,7 @@ export class JavaService {
     child.stderr.on('data', () => {});
     child.on('error', (e) => this.emit('java/status', { message: e.message }));
     child.on('exit', () => {
-      this.emit('java/status', { message: 'Java-сервис остановлен.' });
+      if (this.child === child) this.emit('java/status', { message: 'Java-сервис остановлен.' });
     });
     const connection = createMessageConnection(
       new StreamMessageReader(child.stdout),
@@ -70,7 +81,7 @@ export class JavaService {
     connection.onNotification((method, params) => this.emit(method, params));
     connection.onRequest('workspace/configuration', (params: any) =>
       params.items.map((item: any) => {
-        const config = { java: this.config(settings) };
+        const config = { java: javaConfig };
         return item.section
           ? (item.section.split('.').reduce((value: any, key: string) => value?.[key], config) ??
               null)
@@ -100,7 +111,7 @@ export class JavaService {
               publishDiagnostics: {},
             },
           },
-          initializationOptions: { settings: { java: this.config(settings) } },
+          initializationOptions: { settings: { java: javaConfig } },
         }),
         new Promise((_, reject) => {
           timeout = setTimeout(
@@ -111,7 +122,7 @@ export class JavaService {
       ]);
       await connection.sendNotification('initialized', {});
     } catch (e) {
-      this.stop();
+      if (generation === this.generation) this.stop();
       throw e;
     } finally {
       clearTimeout(timeout);
@@ -121,14 +132,7 @@ export class JavaService {
       message: 'Java-сервис запущен. Импорт проекта и зависимостей может занять время.',
     };
   }
-  private config(settings: Settings) {
-    const runtimes = settings.projectJdks
-      .split('\n')
-      .filter(Boolean)
-      .map((line) => {
-        const [name, ...parts] = line.split('=');
-        return { name: `JavaSE-${name.trim()}`, path: parts.join('=').trim() };
-      });
+  private config(runtimes: Awaited<ReturnType<typeof resolveJavaRuntimes>>['runtimes']) {
     return {
       configuration: { runtimes, updateBuildConfiguration: 'automatic' },
       import: { maven: { enabled: true }, gradle: { enabled: true } },
@@ -163,6 +167,7 @@ export class JavaService {
     return this.connection?.sendNotification(method, params);
   }
   stop() {
+    this.generation++;
     this.connection?.dispose();
     this.connection = undefined;
     this.child?.kill();
