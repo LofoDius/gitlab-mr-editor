@@ -27,7 +27,6 @@ const methods = [
   'submitConflicts',
   'closeConflicts',
   'openDescription',
-  'descriptionDetails',
   'discussions',
   'comment',
   'resolve',

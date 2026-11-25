@@ -1,5 +1,5 @@
 import DOMPurify from 'dompurify';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { MrDescription } from '../shared/types';
 
 function webUrl(value: string, base: string) {
@@ -28,7 +28,7 @@ function renderHtml({ html, mrUrl, projectUrl }: MrDescription) {
       continue;
     }
     link.href = url;
-    link.target = '_blank';
+    link.target = 'mr-description-link';
     link.rel = 'noopener noreferrer';
   }
   for (const image of content.querySelectorAll('img')) {
@@ -47,39 +47,57 @@ function renderHtml({ html, mrUrl, projectUrl }: MrDescription) {
   return content.innerHTML;
 }
 
-export function DescriptionWindow() {
+export function DescriptionWindow({
+  details,
+  onClose,
+}: {
+  details: Promise<MrDescription>;
+  onClose: () => void;
+}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    dialog.current?.showModal();
+  }, []);
   const [description, setDescription] = useState<MrDescription>();
   const [error, setError] = useState('');
   useEffect(() => {
-    void window.api
-      .descriptionDetails()
-      .then(setDescription, (reason: unknown) => setError(String(reason)));
-  }, []);
+    void details.then(setDescription, (reason: unknown) => setError(String(reason)));
+  }, [details]);
   const html = useMemo(() => description && renderHtml(description), [description]);
   return (
-    <main className="mr-description">
-      {error ? (
-        <p role="alert">Не удалось загрузить описание. {error}</p>
-      ) : !description ? (
-        <p role="status">Загрузка описания…</p>
-      ) : (
-        <>
-          <h1>{description.title}</h1>
-          {!description.markdown.trim() ? (
-            <p className="muted">У этого МРа нет описания.</p>
-          ) : description.error ? (
-            <>
-              <p role="alert">GitLab не смог применить форматирование. {description.error}</p>
-              <pre className="description-source">{description.markdown}</pre>
-            </>
-          ) : (
-            <article
-              className="description-markdown"
-              dangerouslySetInnerHTML={{ __html: html ?? '' }}
-            />
-          )}
-        </>
-      )}
-    </main>
+    <dialog
+      ref={dialog}
+      className="description-dialog"
+      aria-label="Описание MR"
+      onClose={onClose}
+      onClick={(event) => {
+        if (event.target === event.currentTarget) event.currentTarget.close();
+      }}
+    >
+      <div className="mr-description">
+        {error ? (
+          <p role="alert">Не удалось загрузить описание. {error}</p>
+        ) : !description ? (
+          <p role="status">Загрузка описания…</p>
+        ) : (
+          <>
+            <h1>{description.title}</h1>
+            {!description.markdown.trim() ? (
+              <p className="muted">У этого МРа нет описания.</p>
+            ) : description.error ? (
+              <>
+                <p role="alert">GitLab не смог применить форматирование. {description.error}</p>
+                <pre className="description-source">{description.markdown}</pre>
+              </>
+            ) : (
+              <article
+                className="description-markdown"
+                dangerouslySetInnerHTML={{ __html: html ?? '' }}
+              />
+            )}
+          </>
+        )}
+      </div>
+    </dialog>
   );
 }

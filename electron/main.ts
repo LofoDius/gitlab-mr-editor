@@ -19,7 +19,6 @@ let conflictDialog:
       submit: (resolutions: unknown) => Promise<void>;
     }
   | undefined;
-let descriptionWindow: { window: BrowserWindow; details: Promise<MrDescription> } | undefined;
 let allowClose = false;
 let api: GitLab | undefined, workspaces: Workspaces | undefined;
 if (process.env.MR_EDITOR_TEST_DATA) app.setPath('userData', process.env.MR_EDITOR_TEST_DATA);
@@ -83,64 +82,31 @@ async function connect(connection: Connection, save: boolean) {
   );
   return user;
 }
-function loadRenderer(target: BrowserWindow, view?: 'conflicts' | 'description') {
+function loadRenderer(target: BrowserWindow, view?: 'conflicts') {
   if (process.env.MR_EDITOR_DEV === '1')
     return target.loadURL(`http://127.0.0.1:5173${view ? `/?${view}=1` : ''}`);
   return target.loadFile(path.join(__dirname, '../../dist/index.html'), {
     query: view ? { [view]: '1' } : undefined,
   });
 }
-async function openDescription(id: number, iid: number, projectPath: string) {
-  if (descriptionWindow) {
-    descriptionWindow.window.focus();
-    return;
-  }
+async function openDescription(
+  id: number,
+  iid: number,
+  projectPath: string,
+): Promise<MrDescription> {
   const client = services().api;
-  const child = new BrowserWindow({
-    parent: window,
-    modal: true,
-    show: false,
-    width: 840,
-    height: 650,
-    title: `Описание МРа !${iid}`,
-    backgroundColor: '#151820',
-    webPreferences: {
-      preload: path.join(__dirname, 'preload.js'),
-      contextIsolation: true,
-      nodeIntegration: false,
-      sandbox: true,
-    },
-  });
-  const details = async (): Promise<MrDescription> => {
-    const mr = await client.mr(id, iid);
-    const markdown = mr.description ?? '';
-    const projectUrl = `${client.connection.server}/${projectPath.split('/').map(encodeURIComponent).join('/')}/`;
-    const description = { title: mr.title, markdown, mrUrl: mr.web_url, projectUrl };
-    if (!markdown.trim()) return description;
-    try {
-      const { html } = await client.markdown(markdown, projectPath);
-      if (typeof html !== 'string') throw new Error('GitLab вернул некорректное описание.');
-      return { ...description, html };
-    } catch (error) {
-      return { ...description, error: error instanceof Error ? error.message : String(error) };
-    }
-  };
-  descriptionWindow = { window: child, details: details() };
-  // The renderer may request the details after the API request has already failed.
-  void descriptionWindow.details.catch(() => {});
-  child.webContents.setWindowOpenHandler(({ url }) => {
-    if (/^https?:\/\//i.test(url)) void shell.openExternal(url).catch(() => {});
-    return { action: 'deny' };
-  });
-  child.webContents.on('will-navigate', (event) => event.preventDefault());
-  child.once('ready-to-show', () => child.show());
-  child.once('closed', () => {
-    descriptionWindow = undefined;
-  });
-  await loadRenderer(child, 'description').catch((error) => {
-    if (!child.isDestroyed()) child.destroy();
-    if (!window.isDestroyed()) throw error;
-  });
+  const mr = await client.mr(id, iid);
+  const markdown = mr.description ?? '';
+  const projectUrl = `${client.connection.server}/${projectPath.split('/').map(encodeURIComponent).join('/')}/`;
+  const description = { title: mr.title, markdown, mrUrl: mr.web_url, projectUrl };
+  if (!markdown.trim()) return description;
+  try {
+    const { html } = await client.markdown(markdown, projectPath);
+    if (typeof html !== 'string') throw new Error('GitLab вернул некорректное описание.');
+    return { ...description, html };
+  } catch (error) {
+    return { ...description, error: error instanceof Error ? error.message : String(error) };
+  }
 }
 const resolveConflicts: ResolveConflicts = (details, apply) =>
   new Promise((resolve, reject) => {
@@ -195,15 +161,6 @@ const resolveConflicts: ResolveConflicts = (details, apply) =>
     });
   });
 function register() {
-  ipcMain.handle('descriptionDetails', (event) => {
-    if (
-      !descriptionWindow ||
-      event.sender !== descriptionWindow.window.webContents ||
-      event.senderFrame !== event.sender.mainFrame
-    )
-      throw new Error('Недоверенный IPC sender.');
-    return descriptionWindow.details;
-  });
   const currentDialog = (event: Electron.IpcMainInvokeEvent) => {
     const dialog = conflictDialog;
     if (
@@ -425,7 +382,11 @@ app.whenReady().then(async () => {
       sandbox: true,
     },
   });
-  window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  window.webContents.setWindowOpenHandler(({ url, frameName }) => {
+    if (frameName === 'mr-description-link' && /^https?:\/\//i.test(url))
+      void shell.openExternal(url).catch(() => {});
+    return { action: 'deny' };
+  });
   window.on('close', (event) => {
     if (!allowClose && !window.webContents.isDestroyed()) {
       event.preventDefault();

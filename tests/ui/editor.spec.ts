@@ -1,10 +1,6 @@
 import { test, expect } from '@playwright/test';
 
-test('connect, choose project, edit diff, send one commit and review discussions', async ({
-  page,
-}) => {
-  const errors: string[] = [];
-  page.on('pageerror', (e) => errors.push(e.message));
+test.beforeEach(async ({ page }) => {
   await page.addInitScript(() => {
     const settings = {
       server: 'https://gitlab.example.test',
@@ -88,7 +84,20 @@ test('connect, choose project, edit diff, send one commit and review discussions
           },
         ],
       }),
-      openDescription: async (...args) => record('openDescription', ...args),
+      openDescription: async (...args) => {
+        record('openDescription', ...args);
+        return {
+          title: 'Update account',
+          markdown: '## Changes',
+          html: `<h2>Changes</h2>
+            <ul class="task-list"><li class="task-list-item"><input type="checkbox" checked> Done</li></ul>
+            <table><tr><th>Field</th><td>Account</td></tr></table>
+            <p><a href="/team/app/-/issues/42">#42</a>
+            <a href="javascript:alert(1)">Unsafe</a><gl-emoji>🎉</gl-emoji></p>`,
+          mrUrl: 'https://gitlab.example.test/team/app/-/merge_requests/8',
+          projectUrl: 'https://gitlab.example.test/team/app/',
+        };
+      },
       project: async () => ({
         id: 1,
         name: 'Accounts',
@@ -208,6 +217,13 @@ test('connect, choose project, edit diff, send one commit and review discussions
       onLsp: () => () => {},
     };
   });
+});
+
+test('connect, choose project, edit diff, send one commit and review discussions', async ({
+  page,
+}) => {
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
   await page.goto('/');
   await page.getByLabel('Access token').fill('test-token');
   await page.getByRole('button', { name: 'Подключиться →' }).click();
@@ -309,12 +325,6 @@ test('connect, choose project, edit diff, send one commit and review discussions
     header.getByRole('button', { name: 'Обновить', exact: true }).locator('svg'),
   ).toBeVisible();
   await expect(header.locator('button + .mr-title')).toBeVisible();
-  await page.getByRole('button', { name: 'Описание', exact: true }).click();
-  expect(
-    await page.evaluate(() =>
-      (window as any).calls.find((call: any) => call.name === 'openDescription'),
-    ),
-  ).toEqual({ name: 'openDescription', args: [1, 42, 'team/accounts'] });
   const approve = page.getByRole('button', { name: 'Approve', exact: true });
   await expect(approve).toHaveAttribute('aria-pressed', 'false');
   await approve.click();
@@ -491,4 +501,44 @@ test('connect, choose project, edit diff, send one commit and review discussions
     { path: 'deleted.txt', choice: 'target' },
   ]);
   expect(errors).toEqual([]);
+});
+
+test('MR description renders GitLab content and closes without leaving the editor', async ({
+  page,
+}) => {
+  await page.goto('/');
+  await page.getByLabel('Access token').fill('test-token');
+  await page.getByRole('button', { name: 'Подключиться →' }).click();
+  await page.getByRole('button', { name: /★.*team\/accounts/ }).click();
+  await page.getByText('Earlier MR 25', { exact: true }).scrollIntoViewIfNeeded();
+  await page.locator('.list-page').evaluate((list) => (list.scrollTop = list.scrollHeight));
+  await page.getByRole('button', { name: /Handle missing account/ }).click();
+  await page.getByRole('button', { name: 'Описание', exact: true }).click();
+  expect(
+    await page.evaluate(() =>
+      (window as any).calls.find((call: any) => call.name === 'openDescription'),
+    ),
+  ).toEqual({ name: 'openDescription', args: [1, 42, 'team/accounts'] });
+  await expect(page.getByRole('heading', { name: 'Update account' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Changes' })).toBeVisible();
+  await expect(page.getByRole('checkbox')).toBeChecked();
+  await expect(page.getByRole('checkbox')).toBeDisabled();
+  await expect(page.getByRole('cell', { name: 'Account' })).toBeVisible();
+  await expect(page.getByRole('link', { name: '#42' })).toHaveAttribute(
+    'href',
+    'https://gitlab.example.test/team/app/-/issues/42',
+  );
+  await expect(page.getByRole('link', { name: 'Unsafe' })).toHaveCount(0);
+  await expect(page.getByText('🎉')).toBeVisible();
+  const description = page.getByRole('dialog', { name: 'Описание MR' });
+  await description.getByRole('heading', { name: 'Changes' }).click();
+  await expect(description).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(description).toBeHidden();
+  const openDescription = page.getByRole('button', { name: 'Описание', exact: true });
+  await expect(openDescription).toBeFocused();
+  await openDescription.click();
+  await expect(description).toBeVisible();
+  await page.mouse.click(5, 5);
+  await expect(description).toBeHidden();
 });

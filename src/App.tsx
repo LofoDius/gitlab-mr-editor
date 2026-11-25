@@ -3,12 +3,14 @@ import type {
   Discussion,
   Jdk,
   MergeRequest,
+  MrDescription,
   Project,
   Settings,
   User,
   Workspace,
 } from '../shared/types';
 const Editor = lazy(() => import('./Editor').then((module) => ({ default: module.Editor })));
+import { DescriptionWindow } from './DescriptionWindow';
 import { FileTree, filesInTreeOrder } from './FileTree';
 import { usePagedList } from './usePagedList';
 
@@ -51,6 +53,7 @@ export function App() {
   const [mr, setMr] = useState<MergeRequest>(),
     [workspace, setWorkspace] = useState<Workspace>(),
     [filePath, setFilePath] = useState('');
+  const [description, setDescription] = useState<Promise<MrDescription>>();
   const [showSettings, setShowSettings] = useState(false),
     [showDiscussions, setShowDiscussions] = useState(false),
     [discussions, setDiscussions] = useState<Discussion[]>([]);
@@ -546,11 +549,15 @@ export function App() {
             </div>
             <button
               disabled={busy}
-              onClick={() =>
-                void run(() =>
-                  api.openDescription(project!.id, mr.iid, project!.path_with_namespace),
-                )
-              }
+              onClick={() => {
+                const details = api.openDescription(
+                  project!.id,
+                  mr.iid,
+                  project!.path_with_namespace,
+                );
+                void details.catch(() => {});
+                setDescription(details);
+              }}
             >
               Описание
             </button>
@@ -971,6 +978,9 @@ export function App() {
             </div>
           </form>
         </div>
+      )}
+      {description && (
+        <DescriptionWindow details={description} onClose={() => setDescription(undefined)} />
       )}
       {sendDialog && (
         <div className="overlay">

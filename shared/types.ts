@@ -154,8 +154,7 @@ export interface Api {
   conflictDetails(): Promise<BranchConflicts>;
   submitConflicts(resolutions: ConflictResolution[]): Promise<void>;
   closeConflicts(): Promise<void>;
-  openDescription(project: number, iid: number, projectPath: string): Promise<void>;
-  descriptionDetails(): Promise<MrDescription>;
+  openDescription(project: number, iid: number, projectPath: string): Promise<MrDescription>;
   discussions(project: number, iid: number): Promise<Discussion[]>;
   comment(
     project: number,

@@ -907,3 +907,23 @@ footer {
 .description-markdown summary {
   cursor: pointer;
 }
+
+.description-dialog {
+  width: min(840px, calc(100% - 48px));
+  height: min(650px, calc(100% - 48px));
+  max-width: none;
+  max-height: none;
+  padding: 0;
+  color: inherit;
+  background: #151820;
+  border: 1px solid #465168;
+  border-radius: 12px;
+}
+
+.description-dialog::backdrop {
+  background: #070b14b8;
+}
+
+.description-dialog .mr-description {
+  min-height: 100%;
+}
