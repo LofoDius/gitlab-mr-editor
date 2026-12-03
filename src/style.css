@@ -927,3 +927,19 @@ footer {
 .description-dialog .mr-description {
   min-height: 100%;
 }
+
+.diff-discussion-controls {
+  position: absolute;
+  inset: 0 0 0 50%;
+  z-index: 5;
+  overflow: hidden;
+  pointer-events: none;
+}
+.diff-discussion-button {
+  position: absolute;
+  left: 0;
+  pointer-events: auto;
+  padding: 0 5px;
+  height: 19px;
+  min-height: 0;
+}

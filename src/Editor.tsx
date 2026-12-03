@@ -1,5 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
-import type { ChangedFile } from '../shared/types';
+import { DefaultLinesDiffComputer } from 'monaco-editor/editor/common/diff/defaultLinesDiffComputer/defaultLinesDiffComputer.js';
+import {
+  discussionPositions,
+  type DiscussionBlock,
+  type DiscussionPosition,
+} from './discussionPositions';
+import type { ChangedFile, Discussion } from '../shared/types';
 import { editorScrollbar, language, monaco } from './monaco';
 const toRange = (r: any): monaco.IRange => ({
   startLineNumber: r.start.line + 1,
@@ -15,10 +21,12 @@ export function Editor({
   javaReady,
   pending,
   onChange,
-  onLine,
   entry,
   selection,
   onAdjacentFile,
+  discussions,
+  onDiscussion,
+  selectedBlockKey,
 }: {
   file: ChangedFile;
   value: string;
@@ -26,15 +34,33 @@ export function Editor({
   javaReady: boolean;
   pending?: boolean;
   onChange: (value: string) => void;
-  onLine: (line: number) => void;
   entry?: -1 | 1;
   selection: number;
   onAdjacentFile: (direction: -1 | 1) => void;
+  discussions: Discussion[];
+  onDiscussion: (block: DiscussionBlock | undefined, refresh?: boolean) => void;
+  selectedBlockKey?: string;
 }) {
   const host = useRef<HTMLDivElement>(null),
     callback = useRef(onChange),
-    lineCallback = useRef(onLine),
     adjacentFile = useRef(onAdjacentFile);
+  const selectedBlock = useRef(selectedBlockKey);
+  selectedBlock.current = selectedBlockKey;
+  const discussionCallback = useRef(onDiscussion);
+  discussionCallback.current = onDiscussion;
+  const positions = useRef<DiscussionPosition[]>([]);
+  const updateDiscussionZones = useRef<() => void>(undefined);
+  useEffect(() => {
+    let active = true;
+    void discussionPositions(file, discussions).then((next) => {
+      if (!active) return;
+      positions.current = next;
+      updateDiscussionZones.current?.();
+    });
+    return () => {
+      active = false;
+    };
+  }, [file, discussions]);
   const initialEntry = useRef(entry);
   adjacentFile.current = onAdjacentFile;
   const [definition, setDefinition] = useState<{ uri: string; content: string; line: number }>();
@@ -51,7 +77,6 @@ export function Editor({
       host.current?.querySelector<HTMLButtonElement>('.revert-change')?.setAttribute('hidden', '');
   }, [readonly]);
   callback.current = onChange;
-  lineCallback.current = onLine;
   useEffect(() => {
     if (!host.current) return;
     let disposed = false,
@@ -84,6 +109,17 @@ export function Editor({
       instance.current = editor;
       const container = host.current!;
       const right = editor.getModifiedEditor();
+      // Monaco's view zones reserve space inside an aria-hidden rendering layer.
+      const discussionControls = document.createElement('div');
+      discussionControls.className = 'diff-discussion-controls';
+      container.append(discussionControls);
+      const layoutDiscussionControls = () => {
+        const left =
+          right.getContainerDomNode().getBoundingClientRect().left -
+          container.getBoundingClientRect().left +
+          right.getLayoutInfo().contentLeft;
+        discussionControls.style.left = `${left}px`;
+      };
       const hint = document.createElement('div');
       hint.className = 'diff-boundary';
       hint.setAttribute('role', 'status');
@@ -104,6 +140,91 @@ export function Editor({
       container.append(revert);
       let hovered: monaco.editor.ILineChange | undefined;
       let diffReady = false;
+      const sourceLines = file.after.split(/\r\n|\r|\n/);
+      let discussionZones: string[] = [];
+      const renderDiscussionZones = () => {
+        const draftChanges =
+          diffReady &&
+          positions.current.some(({ side }) => side === 'new') &&
+          modified.getValue(undefined, true) !== file.after
+            ? new DefaultLinesDiffComputer().computeDiff(sourceLines, modified.getLinesContent(), {
+                ignoreTrimWhitespace: false,
+                maxComputationTimeMs: 100,
+                computeMoves: false,
+              })
+            : undefined;
+        const mapLine = (line: number, edge: 'start' | 'end') => {
+          let offset = 0;
+          for (const { original, modified } of draftChanges?.changes ?? []) {
+            if (line < original.startLineNumber) break;
+            if (line < original.endLineNumberExclusive)
+              return edge === 'start'
+                ? modified.startLineNumber
+                : modified.endLineNumberExclusive - 1;
+            offset = modified.endLineNumberExclusive - original.endLineNumberExclusive;
+          }
+          return line + offset;
+        };
+        const anchors = positions.current.flatMap((position) => {
+          if (position.side === 'old') return [position];
+          if (draftChanges?.hitTimeout || position.end > sourceLines.length) return [];
+          const start = mapLine(position.start, 'start');
+          const end = mapLine(position.end, 'end');
+          return start <= end ? [{ ...position, start, end }] : [];
+        });
+        let selected: DiscussionBlock | undefined;
+        discussionControls.replaceChildren();
+        right.changeViewZones((zones) => {
+          discussionZones.forEach((id) => zones.removeZone(id));
+          discussionZones = [];
+          if (!diffReady || !anchors.length) return;
+          for (const block of editor.getLineChanges() ?? []) {
+            const matching = anchors.filter(({ side, start, end }) => {
+              const [first, last] =
+                side === 'old'
+                  ? [block.originalStartLineNumber, block.originalEndLineNumber]
+                  : [block.modifiedStartLineNumber, block.modifiedEndLineNumber];
+              return last > 0 && start <= last && end >= first;
+            });
+            if (!matching.length) continue;
+            const ids = [...new Set(matching.map(({ id }) => id))];
+            const selection: DiscussionBlock = {
+              key: `${block.originalStartLineNumber}:${block.modifiedStartLineNumber}`,
+              ids,
+              line: block.modifiedEndLineNumber
+                ? block.modifiedStartLineNumber
+                : block.originalStartLineNumber,
+              side: block.modifiedEndLineNumber ? 'new' : 'old',
+            };
+            if (selection.key === selectedBlock.current) selected = selection;
+            const button = document.createElement('button');
+            button.className = 'diff-discussion-button';
+            button.type = 'button';
+            button.title =
+              ids.length > 1 ? `Открыть обсуждения (${ids.length})` : 'Открыть обсуждение';
+            button.setAttribute('aria-label', button.title);
+            button.innerHTML =
+              '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M4 4h16v12H9l-5 4z"/></svg>';
+            button.onclick = () => discussionCallback.current(selection);
+            button.hidden = true;
+            discussionControls.append(button);
+            discussionZones.push(
+              zones.addZone({
+                afterLineNumber: block.modifiedEndLineNumber || block.modifiedStartLineNumber,
+                ordinal: 20_000,
+                heightInPx: 23,
+                domNode: document.createElement('div'),
+                onDomNodeTop: (top) => {
+                  button.hidden = top <= -23 || top >= discussionControls.clientHeight;
+                  button.style.top = `${top + 2}px`;
+                },
+              }),
+            );
+          }
+        });
+        if (diffReady && selectedBlock.current) discussionCallback.current(selected, true);
+      };
+      updateDiscussionZones.current = renderDiscussionZones;
       const pendingNavigation: (-1 | 1)[] = [];
       const hideRevert = () => {
         hovered = undefined;
@@ -207,19 +328,18 @@ export function Editor({
         right.focus();
       };
       const diffSubscriptions = [
+        right.onDidLayoutChange(layoutDiscussionControls),
         modified.onDidChangeContent(() => {
           clearBoundary();
           diffReady = false;
           hideRevert();
           callback.current(modified.getValue(undefined, true));
         }),
-        right.onDidChangeCursorPosition((e) => {
-          clearBoundary();
-          lineCallback.current(e.position.lineNumber);
-        }),
+        right.onDidChangeCursorPosition(clearBoundary),
         right.onMouseDown(clearBoundary),
         editor.onDidUpdateDiff(() => {
           diffReady = true;
+          renderDiscussionZones();
           hideRevert();
           const direction = initialEntry.current;
           if (direction) {
@@ -228,7 +348,6 @@ export function Editor({
             const block = direction === 1 ? blocks[0] : blocks.at(-1);
             const line = block?.start ?? (direction === 1 ? 1 : modified.getLineCount());
             goToLine(line);
-            lineCallback.current(line);
             if (document.activeElement === document.body) right.focus();
           }
           for (const direction of pendingNavigation.splice(0)) {
@@ -255,6 +374,7 @@ export function Editor({
         }),
       ];
       editor.setModel({ original, modified });
+      layoutDiscussionControls();
       right.focus();
       let version = 1;
       const notify = (method: string, params: unknown) =>
@@ -443,8 +563,10 @@ export function Editor({
         container.removeEventListener('keydown', moveBetweenChanges, true);
         container.removeEventListener('mouseleave', hideRevert);
         clearBoundary();
+        updateDiscussionZones.current = undefined;
         hint.remove();
         revert.remove();
+        discussionControls.remove();
         editor.setModel(null);
         editor.dispose();
         instance.current = null;

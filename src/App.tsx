@@ -10,6 +10,7 @@ import type {
   Workspace,
 } from '../shared/types';
 const Editor = lazy(() => import('./Editor').then((module) => ({ default: module.Editor })));
+import { visibleDiscussions, type DiscussionBlock } from './discussionPositions';
 import { DescriptionWindow } from './DescriptionWindow';
 import { FileTree, filesInTreeOrder } from './FileTree';
 import { usePagedList } from './usePagedList';
@@ -54,17 +55,18 @@ export function App() {
     [workspace, setWorkspace] = useState<Workspace>(),
     [filePath, setFilePath] = useState('');
   const [description, setDescription] = useState<Promise<MrDescription>>();
-  const [showSettings, setShowSettings] = useState(false),
-    [showDiscussions, setShowDiscussions] = useState(false),
-    [discussions, setDiscussions] = useState<Discussion[]>([]);
+  const [showSettings, setShowSettings] = useState(false);
+  const [discussions, setDiscussions] = useState<Discussion[]>([]);
+  const [discussionBlock, setDiscussionBlock] = useState<DiscussionBlock>();
+  const visibleThreads = useMemo(() => visibleDiscussions(discussions), [discussions]);
+  const blockThreads = visibleThreads.filter(({ id }) => discussionBlock?.ids.includes(id));
+  const threadList = useRef<HTMLDivElement>(null);
   const [fileEntry, setFileEntry] = useState<-1 | 1>();
   const [fileSelection, setFileSelection] = useState(0);
   const [checkingHead, setCheckingHead] = useState<string>();
   const codePanel = useRef<HTMLElement>(null);
   const [body, setBody] = useState(''),
-    [reply, setReply] = useState<string>(),
-    [line, setLine] = useState(1),
-    [inline, setInline] = useState(false);
+    [reply, setReply] = useState<string>();
   const [commit, setCommit] = useState(''),
     [sendDialog, setSendDialog] = useState(false),
     [mergeDialog, setMergeDialog] = useState(false),
@@ -184,6 +186,11 @@ export function App() {
         await api.saveSettings(next);
       }
     });
+  const closeBlockDiscussions = () => {
+    setDiscussionBlock(undefined);
+    setReply(undefined);
+    setBody('');
+  };
   const open = (item: MergeRequest) =>
     void run(async () => {
       await flush();
@@ -196,18 +203,31 @@ export function App() {
       setWorkspace(ws);
       setFilePath(ws.files[0]?.path || '');
       setFileEntry(1);
-      setLine(1);
       setCommit(`Fix: ${current.title.replace(/^Draft:\s*/i, '')}`);
-      setShowDiscussions(false);
-      setInline(false);
-      setReply(undefined);
+      setDiscussions([]);
+      closeBlockDiscussions();
     });
   const refreshMr = async () => {
     if (project && mr) {
       setMr(await api.mr(project.id, mr.iid));
-      if (showDiscussions) setDiscussions(await api.discussions(project.id, mr.iid));
+      setDiscussions(await api.discussions(project.id, mr.iid));
     }
   };
+  const discussionIid = mr?.iid;
+  const discussionHead = workspace?.head;
+  useEffect(() => {
+    if (!projectId || !discussionIid) return;
+    let active = true;
+    void api.discussions(projectId, discussionIid).then(
+      (threads) => {
+        if (active) setDiscussions(threads);
+      },
+      () => {},
+    );
+    return () => {
+      active = false;
+    };
+  }, [projectId, discussionIid, discussionHead]);
   const reviewIid = mr?.state === 'opened' ? mr.iid : undefined;
   useEffect(() => {
     if (!projectId || !reviewIid || busy) return;
@@ -254,6 +274,9 @@ export function App() {
       setMessage('Действие выполнено.');
     });
   const file = workspace?.files.find((f) => f.path === filePath);
+  useEffect(() => {
+    closeBlockDiscussions();
+  }, [filePath, workspace?.head, workspace?.base]);
   const unavailable = file?.binary || file?.special;
   useEffect(() => {
     if (unavailable) codePanel.current?.focus();
@@ -264,7 +287,6 @@ export function App() {
       setFileEntry(direction);
       setFilePath(path);
       setFileSelection((selection) => selection + 1);
-      if (path !== filePath) setLine(1);
     });
   const adjacentFile = (direction: -1 | 1) => {
     if (busy || !workspace) return;
@@ -562,18 +584,6 @@ export function App() {
               Описание
             </button>
             <button
-              disabled={busy}
-              onClick={() =>
-                void run(async () => {
-                  await flush();
-                  setDiscussions(await api.discussions(project!.id, mr.iid));
-                  setShowDiscussions(!showDiscussions);
-                })
-              }
-            >
-              Обсуждения
-            </button>
-            <button
               className="primary"
               disabled={busy || !changed.length || mr.state !== 'opened'}
               onClick={() => setSendDialog(true)}
@@ -739,10 +749,23 @@ export function App() {
                       javaReady={javaReady}
                       pending={workspace.pending || busy}
                       onChange={change}
-                      onLine={setLine}
                       entry={fileEntry}
                       selection={fileSelection}
                       onAdjacentFile={adjacentFile}
+                      discussions={discussions}
+                      selectedBlockKey={discussionBlock?.key}
+                      onDiscussion={(block, refresh) => {
+                        if (!block) {
+                          closeBlockDiscussions();
+                        } else {
+                          setDiscussionBlock(block);
+                          if (!refresh && block.key !== discussionBlock?.key) {
+                            setReply(undefined);
+                            setBody('');
+                            if (threadList.current) threadList.current.scrollTop = 0;
+                          }
+                        }
+                      }}
                     />
                   </Suspense>
                 )
@@ -750,40 +773,31 @@ export function App() {
                 <div className="empty">Нет изменений для просмотра</div>
               )}
             </section>
-            {showDiscussions && (
+            {discussionBlock && (
               <aside className="discussions">
                 <div className="panel-label">
                   ОБСУЖДЕНИЯ
-                  <button className="quiet" onClick={() => setShowDiscussions(false)}>
+                  <button className="quiet" onClick={closeBlockDiscussions}>
                     ×
                   </button>
                 </div>
-                <div className="threads">
-                  {discussions.map((d) => (
+                <div className="threads" ref={threadList}>
+                  {blockThreads.map((d) => (
                     <article className="thread" key={d.id}>
-                      {d.notes
-                        .filter((n) => !n.system)
-                        .map((n) => (
-                          <div className="note" key={n.id}>
-                            <strong>{n.author.name}</strong>
-                            {n.position && (
-                              <small>
-                                {n.position.new_path || n.position.old_path}:
-                                {n.position.new_line || n.position.old_line}
-                              </small>
-                            )}
-                            <p>{n.body}</p>
-                          </div>
-                        ))}
+                      {d.notes.map((n) => (
+                        <div className="note" key={n.id}>
+                          <strong>{n.author.name}</strong>
+                          {n.position && (
+                            <small>
+                              {n.position.new_path || n.position.old_path}:
+                              {n.position.new_line || n.position.old_line}
+                            </small>
+                          )}
+                          <p>{n.body}</p>
+                        </div>
+                      ))}
                       <div className="thread-actions">
-                        <button
-                          onClick={() => {
-                            setReply(d.id);
-                            setInline(false);
-                          }}
-                        >
-                          Ответить
-                        </button>
+                        <button onClick={() => setReply(d.id)}>Ответить</button>
                         {d.notes.some((n) => n.resolvable) && (
                           <button
                             disabled={busy}
@@ -805,13 +819,21 @@ export function App() {
                   className="comment-form"
                   onSubmit={(e) => {
                     e.preventDefault();
+                    if (busy || !body.trim() || !file || (!reply && changed.length)) return;
                     void run(async () => {
                       await api.comment(
                         project!.id,
                         mr.iid,
                         body,
                         reply,
-                        inline ? { path: filePath, line } : undefined,
+                        reply
+                          ? undefined
+                          : {
+                              path: filePath,
+                              oldPath: file.oldPath,
+                              line: discussionBlock.line,
+                              side: discussionBlock.side,
+                            },
                       );
                       setBody('');
                       setReply(undefined);
@@ -832,18 +854,10 @@ export function App() {
                     value={body}
                     onChange={(e) => setBody(e.target.value)}
                   />
-                  {!reply && (
-                    <label className="checkbox">
-                      <input
-                        type="checkbox"
-                        checked={inline}
-                        disabled={!!changed.length || !file}
-                        onChange={(e) => setInline(e.target.checked)}
-                      />
-                      К строке {line} текущего файла
-                    </label>
-                  )}
-                  <button className="primary" disabled={busy || !body.trim()}>
+                  <button
+                    className="primary"
+                    disabled={busy || !body.trim() || (!reply && (!file || !!changed.length))}
+                  >
                     Отправить комментарий
                   </button>
                 </form>

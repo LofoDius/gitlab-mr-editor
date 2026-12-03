@@ -271,7 +271,7 @@ function register() {
       iid: number,
       body: string,
       discussion?: string,
-      position?: { path: string; line: number },
+      position?: { path: string; line: number; oldPath?: string; side?: 'old' | 'new' },
     ) => {
       const client = services().api,
         prefix = `/projects/${integer(id)}/merge_requests/${integer(iid)}`;
@@ -284,9 +284,9 @@ function register() {
           base_sha: mr.diff_refs.base_sha,
           start_sha: mr.diff_refs.start_sha,
           head_sha: mr.diff_refs.head_sha,
-          old_path: string(position.path),
-          new_path: position.path,
-          new_line: integer(position.line),
+          old_path: string(position.oldPath ?? position.path),
+          new_path: string(position.path),
+          [position.side === 'old' ? 'old_line' : 'new_line']: integer(position.line),
         };
       }
       await client.request(

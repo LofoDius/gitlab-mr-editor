@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { test, expect } from '@playwright/test';
 
 test.beforeEach(async ({ page }) => {
@@ -186,6 +187,7 @@ test.beforeEach(async ({ page }) => {
             {
               id: 1,
               body: 'Please check the default',
+              position: { old_path: 'src/Account.java', old_line: 2 },
               author: user,
               resolvable: true,
               resolved: false,
@@ -309,18 +311,14 @@ test('connect, choose project, edit diff, send one commit and review discussions
   const firstChange = modified.getByText('int count = 2;', { exact: true });
   const secondChange = modified.getByText('int limit = 2;', { exact: true });
   const cursor = modified.locator('.cursors-layer .cursor');
+  const cursorDistance = async (line: typeof cursor) => {
+    const [cursorBox, lineBox] = await Promise.all([cursor.boundingBox(), line.boundingBox()]);
+    return cursorBox && lineBox ? Math.abs(cursorBox.y - lineBox.y) : Infinity;
+  };
   await expect(modified.locator(':focus')).toHaveCount(1);
-  await expect
-    .poll(async () =>
-      Math.abs((await cursor.boundingBox())!.y - (await firstChange.boundingBox())!.y),
-    )
-    .toBeLessThan(3);
+  await expect.poll(() => cursorDistance(firstChange)).toBeLessThan(3);
   await page.keyboard.press('PageDown');
-  await expect
-    .poll(async () =>
-      Math.abs((await cursor.boundingBox())!.y - (await secondChange.boundingBox())!.y),
-    )
-    .toBeLessThan(3);
+  await expect.poll(() => cursorDistance(secondChange)).toBeLessThan(3);
   await expect(
     header.getByRole('button', { name: 'Обновить', exact: true }).locator('svg'),
   ).toBeVisible();
@@ -337,9 +335,11 @@ test('connect, choose project, edit diff, send one commit and review discussions
   await firstChange.click();
   const firstTop = (await cursor.boundingBox())!.y;
   await page.keyboard.press('PageDown');
-  await expect.poll(async () => (await cursor.boundingBox())!.y).toBeGreaterThan(firstTop);
+  await expect
+    .poll(async () => (await cursor.boundingBox())?.y ?? -Infinity)
+    .toBeGreaterThan(firstTop);
   await page.keyboard.press('PageUp');
-  await expect.poll(async () => (await cursor.boundingBox())!.y).toBe(firstTop);
+  await expect.poll(async () => (await cursor.boundingBox())?.y ?? -Infinity).toBe(firstTop);
   await page.keyboard.press('PageDown');
   await page.keyboard.press('PageDown');
   const lastChangeHint = page.getByText('Это последнее изменение в файле');
@@ -350,30 +350,18 @@ test('connect, choose project, edit diff, send one commit and review discussions
   await expect(page.locator('.file-heading')).toHaveText('src/Next.txt');
   await expect(modified.getByText('start', { exact: true })).toBeVisible();
   const nextChange = modified.getByText('after', { exact: true });
-  await expect
-    .poll(async () =>
-      Math.abs((await cursor.boundingBox())!.y - (await nextChange.boundingBox())!.y),
-    )
-    .toBeLessThan(3);
+  await expect.poll(() => cursorDistance(nextChange)).toBeLessThan(3);
   await page.keyboard.press('PageUp');
   await page.keyboard.press('PageUp');
   await expect(page.locator('.file-heading')).toHaveText('src/Account.java');
   await expect(page.getByText('Это первое изменение в файле')).toHaveCount(0);
-  await expect
-    .poll(async () =>
-      Math.abs((await cursor.boundingBox())!.y - (await secondChange.boundingBox())!.y),
-    )
-    .toBeLessThan(3);
+  await expect.poll(() => cursorDistance(secondChange)).toBeLessThan(3);
   await page.getByRole('button', { name: /Next.txt/ }).click();
   await expect(page.locator('.monaco-diff-editor .editor.modified').locator(':focus')).toHaveCount(
     1,
   );
   await page.keyboard.press('PageDown');
-  await expect
-    .poll(async () =>
-      Math.abs((await cursor.boundingBox())!.y - (await nextChange.boundingBox())!.y),
-    )
-    .toBeLessThan(3);
+  await expect.poll(() => cursorDistance(nextChange)).toBeLessThan(3);
   await page.getByRole('button', { name: /Account.java/ }).click();
   await secondChange.hover();
   await page.getByRole('button', { name: 'Revert', exact: true }).click();
@@ -398,10 +386,11 @@ test('connect, choose project, edit diff, send one commit and review discussions
   expect(
     await page.evaluate(() => (window as any).calls.filter((c: any) => c.name === 'send').length),
   ).toBe(1);
-  await page.getByRole('button', { name: 'Обсуждения', exact: true }).click();
+  await page.getByRole('button', { name: 'Открыть обсуждение', exact: true }).click();
   await expect(page.getByText('Please check the default')).toBeVisible();
   await page.getByPlaceholder('Написать комментарий…').fill('Checked.');
   await page.getByRole('button', { name: 'Отправить комментарий' }).click();
+  await page.locator('.discussions').getByRole('button', { name: '×' }).click();
   await page.getByRole('button', { name: 'Подключить Java', exact: true }).click();
   await page.getByRole('button', { name: 'Доверять и подключить' }).click();
   await expect(page.getByRole('button', { name: '● Java подключена' })).toBeVisible();
@@ -541,4 +530,86 @@ test('MR description renders GitLab content and closes without leaving the edito
   await expect(description).toBeVisible();
   await page.mouse.click(5, 5);
   await expect(description).toBeHidden();
+});
+
+test('diff discussion buttons reveal the corresponding threads', async ({ page }) => {
+  await page.goto('/');
+  const path = 'src/Account.java';
+  const hash = createHash('sha1').update(path).digest('hex');
+  await page.evaluate(
+    ({ path, hash }) => {
+      const note = {
+        author: { id: 1, name: 'Alice', username: 'alice' },
+        resolvable: true,
+        resolved: false,
+        system: false,
+      };
+      window.api.discussions = async () => [
+        {
+          id: 'inline',
+          notes: [
+            {
+              ...note,
+              id: 1,
+              body: 'Old line\n\n<!-- ai-self-healing:marker -->',
+              position: { old_path: path, old_line: 2 },
+            },
+          ],
+        },
+        { id: 'linked', notes: [{ ...note, id: 2, body: `[Check this](#${hash}_0_13)` }] },
+        { id: 'general', notes: [{ ...note, id: 3, body: 'General comment' }] },
+        {
+          id: 'empty',
+          notes: [
+            { ...note, id: 4, body: '<!-- hidden -->', position: { new_path: path, new_line: 2 } },
+          ],
+        },
+        {
+          id: 'system',
+          notes: [
+            {
+              ...note,
+              id: 5,
+              body: 'System note',
+              system: true,
+              position: { new_path: path, new_line: 2 },
+            },
+          ],
+        },
+        {
+          id: 'second-inline',
+          notes: [
+            {
+              ...note,
+              id: 6,
+              body: 'Also on the first block',
+              position: { new_path: path, new_line: 2 },
+            },
+          ],
+        },
+      ];
+    },
+    { path, hash },
+  );
+  await page.getByLabel('Access token').fill('test-token');
+  await page.getByRole('button', { name: 'Подключиться →' }).click();
+  await page.getByRole('button', { name: /★.*team\/accounts/ }).click();
+  await page.getByText('Earlier MR 25', { exact: true }).scrollIntoViewIfNeeded();
+  await page.locator('.list-page').evaluate((list) => (list.scrollTop = list.scrollHeight));
+  await page.getByRole('button', { name: /Handle missing account/ }).click();
+  await expect(page.getByRole('button', { name: 'Обсуждения', exact: true })).toHaveCount(0);
+  const panel = page.locator('.discussions');
+  await expect(panel).toBeHidden();
+  await page.getByRole('button', { name: 'Открыть обсуждения (2)', exact: true }).click();
+  await expect(panel.locator('.thread')).toHaveCount(2);
+  await expect(panel.getByText('Old line', { exact: true })).toBeVisible();
+  await expect(panel.getByText('Also on the first block')).toBeVisible();
+  await expect(
+    panel.getByText(/ai-self-healing|General comment|Check this|System note/),
+  ).toHaveCount(0);
+  await expect(panel.getByRole('checkbox')).toHaveCount(0);
+  await page.getByRole('button', { name: 'Открыть обсуждение', exact: true }).click();
+  await expect(panel.locator('.thread')).toHaveCount(1);
+  await expect(panel.getByText('Check this')).toBeVisible();
+  await expect(panel.getByText(/Old line|General comment/)).toHaveCount(0);
 });

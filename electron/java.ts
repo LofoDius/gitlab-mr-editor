@@ -38,7 +38,14 @@ export class JavaService {
     const configuration = path.join(metadata, 'configuration', path.basename(serverHome));
     await mkdir(configuration, { recursive: true });
     const sharedConfiguration = await findServerConfig(serverHome);
-    const lombok = (await findLombok(serverHome)) ?? (await findLombok(settings.jdtlsHome));
+    let lombokError: string | undefined;
+    const lombok =
+      (await findLombok(serverHome)) ??
+      (await findLombok(settings.jdtlsHome)) ??
+      (await this.tools.lombok().catch((error: Error) => {
+        lombokError = error.message;
+        return undefined;
+      }));
     if (generation !== this.generation) throw new Error('Запуск Java-сервиса отменён.');
     const javaConfig = this.config(runtimes);
     const args = [
@@ -129,7 +136,9 @@ export class JavaService {
     }
     return {
       running: true,
-      message: 'Java-сервис запущен. Импорт проекта и зависимостей может занять время.',
+      message: lombokError
+        ? `Java-сервис запущен без Lombok. ${lombokError}`
+        : 'Java-сервис запущен. Импорт проекта и зависимостей может занять время.',
     };
   }
   private config(runtimes: Awaited<ReturnType<typeof resolveJavaRuntimes>>['runtimes']) {

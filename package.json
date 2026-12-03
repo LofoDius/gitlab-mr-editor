@@ -1,6 +1,6 @@
 {
   "name": "gitlab-mr-editor",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "A focused desktop editor for GitLab merge requests",
   "main": "dist-electron/electron/main.js",

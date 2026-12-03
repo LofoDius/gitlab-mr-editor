@@ -12,6 +12,8 @@ import type { Jdk, Settings } from '../shared/types.js';
 const exec = promisify(execFile);
 const serverVersion = '1.61.0';
 const minimumJava = 21;
+const lombokVersion = '1.18.46';
+const lombokChecksum = '01f7b1a015e33e2b62d5f5f37053306357ab1415fd181fcba7794f5d198c1126';
 const serverArchive = `jdt-language-server-${serverVersion}-202609031315.tar.gz`;
 const serverUrls = [
   `https://download.eclipse.org/jdtls/milestones/${serverVersion}/${serverArchive}`,
@@ -180,6 +182,26 @@ export class JavaTools {
     );
   }
 
+  async lombok() {
+    const name = `lombok-${lombokVersion}`;
+    const directory = await this.install(
+      name,
+      async () => ({
+        urls: [
+          `https://repo.maven.apache.org/maven2/org/projectlombok/lombok/${lombokVersion}/${name}.jar`,
+        ],
+        checksum: lombokChecksum,
+      }),
+      async (directory) => {
+        const jar = await readFile(path.join(directory, 'lombok.jar'));
+        if (createHash('sha256').update(jar).digest('hex') !== lombokChecksum)
+          throw new Error('Контрольная сумма Lombok не совпала.');
+      },
+      'jar',
+    );
+    return path.join(directory, 'lombok.jar');
+  }
+
   async runtime(jdks: Jdk[]) {
     const arch = process.arch === 'arm64' ? 'aarch64' : 'x64';
     const aliases = arch === 'aarch64' ? ['aarch64', 'arm64'] : ['x86_64', 'amd64', 'x64'];
@@ -208,7 +230,7 @@ export class JavaTools {
       async (directory) => {
         await access(path.join(directory, javaRoot, 'bin', javaExecutable), constants.X_OK);
       },
-      true,
+      'runtime',
     );
     return path.join(location, javaRoot, 'bin', javaExecutable);
   }
@@ -217,11 +239,11 @@ export class JavaTools {
     name: string,
     asset: () => Promise<{ urls: string[]; checksum: string }>,
     validate: (directory: string) => Promise<void>,
-    moveArchiveRoot = false,
+    format: 'tar' | 'runtime' | 'jar' = 'tar',
   ) {
     const current = this.installs.get(name);
     if (current) return current;
-    const installation = this.extract(name, asset, validate, moveArchiveRoot);
+    const installation = this.extract(name, asset, validate, format);
     this.installs.set(name, installation);
     try {
       return await installation;
@@ -234,7 +256,7 @@ export class JavaTools {
     name: string,
     asset: () => Promise<{ urls: string[]; checksum: string }>,
     validate: (directory: string) => Promise<void>,
-    moveArchiveRoot: boolean,
+    format: 'tar' | 'runtime' | 'jar',
   ) {
     const destination = path.join(this.directory, name);
     if (
@@ -262,8 +284,9 @@ export class JavaTools {
         }
       }
       await mkdir(extracted);
-      await exec('tar', ['-xf', archive, '-C', extracted], { timeout: 60_000 });
-      if (moveArchiveRoot) {
+      if (format === 'jar') await rename(archive, path.join(extracted, 'lombok.jar'));
+      else await exec('tar', ['-xf', archive, '-C', extracted], { timeout: 60_000 });
+      if (format === 'runtime') {
         const roots = (await readdir(extracted, { withFileTypes: true })).filter((entry) =>
           entry.isDirectory(),
         );

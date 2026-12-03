@@ -108,7 +108,16 @@ export interface Note {
   resolvable: boolean;
   resolved: boolean;
   system: boolean;
-  position?: { new_path?: string; old_path?: string; new_line?: number; old_line?: number };
+  position?: {
+    new_path?: string;
+    old_path?: string;
+    new_line?: number;
+    old_line?: number;
+    line_range?: {
+      start: { old_line?: number | null; new_line?: number | null };
+      end: { old_line?: number | null; new_line?: number | null };
+    };
+  };
 }
 export interface Discussion {
   id: string;
@@ -161,7 +170,7 @@ export interface Api {
     iid: number,
     body: string,
     discussion?: string,
-    position?: { path: string; line: number },
+    position?: { path: string; line: number; oldPath?: string; side?: 'old' | 'new' },
   ): Promise<void>;
   resolve(project: number, iid: number, discussion: string, resolved: boolean): Promise<void>;
   action(
